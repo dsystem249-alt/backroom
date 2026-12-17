@@ -158,7 +158,7 @@
     if (busy) return; busy = true; active = a; send = sender; stopped = false; speed = a.speed || 'normal';
     try {
       show(async () => { stopped = true; }); await wait(1200); safe(); let t = null;
-      if (a.sales) await sales(a.sales); else { t = await send({ do: 'task', id: a.id }); if (!DO[t.type]) throw new Stop('This step needs you.'); if (await DO[t.type](t) !== 'done') return; }
+      if (a.sales) await sales(a.sales); else { t = await send({ do: 'task', id: a.id }); if (t.payload?.restore_review) throw Object.assign(new Stop('Check this restored task first.'), { code: 'not_waiting' }); if (!DO[t.type]) throw new Stop('This step needs you.'); if (await DO[t.type](t) !== 'done') return; }
       await send({ do: 'workDone' });
     } catch (e) {
       const kind = e.kind; if (e.code === 'not_waiting') return send({ do: 'workDone' }).catch(() => {});

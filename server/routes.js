@@ -9,6 +9,8 @@ import { CATEGORIES } from './core/notify.js';
 import { MIME } from './core/photos.js';
 import * as practice from './adapters/practice.js';
 import { autofill } from './core/autofill.js';
+import { writeZip } from './lib/zip.js';
+import { confirmRefundDate, taxFiles, verifyCost } from './core/tax.js';
 import { DEFAULTS } from './core/settings.js';
 
 const ids = b => { const l = b.ids ?? b.id; const a = (Array.isArray(l) ? l : [l]).map(Number); if (!a.length || a.some(n => !Number.isInteger(n) || n < 1) || a.length > 20000) throw new AppError('Choose at least one thing first.'); return a; };
@@ -104,10 +106,25 @@ export function makeRouter(app) {
   // Analytics and expenses
   g('/analytics', ({ ctx, q }) => ctx.analytics.report(q)); g('/analytics/drill', ({ ctx, q }) => ctx.analytics.drill(q)); g('/analytics/inventory', ({ ctx, q }) => ctx.analytics.inventory(q));
   g('/expenses', ({ ctx, q }) => ctx.expenses.list(q)); P('/expenses', ({ ctx, body }) => ctx.expenses.create(body));
-  g('/expenses/report', ({ ctx, q }) => ctx.expenses.report(q)); g('/expenses/tax', ({ ctx, q }) => ctx.expenses.taxSummary(+q.year || new Date().getFullYear())); g('/expenses/reconcile', ({ ctx, q }) => ctx.expenses.reconcile(q));
+  g('/expenses/report', ({ ctx, q }) => ctx.expenses.report(q)); g('/expenses/tax', ({ ctx, q }) => ctx.expenses.taxSummary(q.year)); g('/expenses/reconcile', ({ ctx, q }) => ctx.expenses.reconcile(q));
+  P('/expenses/tax/cost/:id', ({ ctx, params, body }) => verifyCost(ctx, params.id, body.unit_cost));
+  P('/expenses/tax/refund/:id', ({ ctx, params, body }) => confirmRefundDate(ctx, params.id, body.date));
+  g('/expenses/tax/summary.csv', ({ ctx, q, req, res }) => {
+    const report = ctx.importer.exportCsv('tax', q);
+    download(req, res, (ctx.practice ? 'practice-' : '') + report.filename, 'text/csv; charset=utf-8', report.csv);
+  });
+  g('/export/tax.zip', async ({ ctx, q, req, res }) => {
+    const { year, files } = taxFiles(ctx, q.year);
+    const name = `backroom-${ctx.practice ? 'practice-' : ''}tax-${year}.zip`;
+    res.setHeader('Content-Type', 'application/zip');
+    res.setHeader('Content-Disposition', `attachment; filename="${name}"`);
+    res.setHeader('Cache-Control', 'no-store');
+    if (req.method !== 'HEAD') await writeZip(res, files);
+    res.end();
+  });
   g('/expenses/recurring', ({ ctx }) => ctx.expenses.recurring()); P('/expenses/recurring', ({ ctx, body }) => ctx.expenses.saveRecurring(body)); r.add('PATCH', '/expenses/recurring/:id', ({ ctx, params, body }) => ctx.expenses.saveRecurring(body, params.id)); r.add('DELETE', '/expenses/recurring/:id', ({ ctx, params }) => ctx.expenses.removeRecurring(params.id));
   g('/expenses/categories', ({ ctx }) => ctx.expenses.categories()); P('/expenses/categories', ({ ctx, body }) => ctx.expenses.addCategory(body.label)); r.add('DELETE', '/expenses/categories/:key', ({ ctx, params }) => ctx.expenses.removeCategory(params.key));
-  g('/expenses/:id', ({ ctx, params }) => ctx.expenses.get(params.id)); r.add('PATCH', '/expenses/:id', ({ ctx, params, body }) => ctx.expenses.patch(params.id, body)); r.add('DELETE', '/expenses/:id', ({ ctx, params }) => ctx.expenses.remove(params.id)); P('/expenses/:id/receipt', ({ ctx, params, body, q }) => ctx.expenses.receipt(params.id, body, q.name), raw); r.add('DELETE', '/expenses/:id/receipt', ({ ctx, params }) => ctx.expenses.receipt(params.id, null));
+  g('/expenses/:id', ({ ctx, params }) => ctx.expenses.get(params.id)); r.add('PATCH', '/expenses/:id', ({ ctx, params, body }) => ctx.expenses.patch(params.id, body)); r.add('DELETE', '/expenses/:id', ({ ctx, params }) => ctx.expenses.remove(params.id)); P('/expenses/:id/receipt', ({ ctx, params, body, q }) => ctx.expenses.receipt(params.id, body, q.name, q.missing === '1'), raw); r.add('DELETE', '/expenses/:id/receipt', ({ ctx, params }) => ctx.expenses.receipt(params.id, null));
 
   // Marketplace connections
   const C = f => a => { if (!Object.hasOwn(MARKETS, a.params.mp)) throw new AppError('Unknown marketplace', 404); return f(a.ctx.connections, a.params.mp, a.body, a); };

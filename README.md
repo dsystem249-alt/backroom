@@ -33,9 +33,18 @@ Turn on **Phone access** in Settings. Backroom shows an address to open on your 
 
 Everything is in the `data` folder. Keep a second backup on another drive: Settings, Backups, Second backup folder.
 
-## Updating
+## Taxes
 
-Replace every folder except `data`. Backroom upgrades its database on the next start.
+Keep recording sales as usual. Backroom builds the annual summary in the background. Open **More → Taxes** on the seller’s phone to check missing costs, attach receipts, confirm fees or print a summary. An admin can open **Taxes → Download tax folder** to save seven CSV reports and the attached receipts for one year. See [how the totals work](docs/USER_GUIDE.md#taxes).
+
+## Updating from v3
+
+1. In **Settings → Backups**, download a full backup. Stop Backroom and keep a copy of the old folder, including its data, in case you need to go back.
+2. On a PC, replace the application files while keeping the entire `data` folder in place. For a home server, follow [the server update steps](docs/SERVER.md#updates) and keep `deploy/data` and the server configuration.
+3. Start Backroom. The first start upgrades the database. Reload the extension on the browser’s extensions page and refresh any open Backroom tabs.
+4. Check **Settings → Home server and help → Email them to** if you want help requests by email. New installations leave the recipient blank. Saved settings carry over.
+
+Restoring a backup puts pending listing work on hold. Check each marketplace before retrying a task so you don’t repeat a listing that already went live.
 
 ## Documents
 

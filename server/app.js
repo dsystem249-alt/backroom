@@ -1,4 +1,6 @@
 import fs from 'node:fs';
+import os from 'node:os';
+import { DatabaseSync } from 'node:sqlite';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Context } from './core/context.js';
@@ -9,20 +11,40 @@ import { makeRouter } from './routes.js';
 const ROOT = path.join(path.dirname(fileURLToPath(import.meta.url)), '..');
 export const VERSION = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8')).version;
 
-/** Only one copy may use a data folder at a time: two would both work the marketplace queue. */
+// Keep an exclusive OS-backed lock while either workspace is open. A separate
+// file keeps it in force during restores. A crash releases it automatically.
 function lock(dir) {
-  const f = path.join(dir, 'running.lock');
-  for (let i = 0; i < 2; i++) {
-    try { fs.writeFileSync(f, String(process.pid), { flag: 'wx' }); return () => { try { if (fs.readFileSync(f, 'utf8') === String(process.pid)) fs.unlinkSync(f); } catch { /* already gone */ } }; }
-    catch (e) {
-      if (e.code !== 'EEXIST') throw e; const pid = +fs.readFileSync(f, 'utf8'); let alive = false;
-      if (pid && pid !== process.pid) try { process.kill(pid, 0); alive = true; } catch (x) { alive = x.code === 'EPERM'; }
-      if (alive) throw Object.assign(new Error('Backroom is already running.'), { code: 'RUNNING', pid }); fs.unlinkSync(f); // left behind by a crash or power cut
+  const marker = path.join(dir, 'running.lock');
+  const guard = new DatabaseSync(path.join(dir, 'running.sqlite'));
+  const running = () => Object.assign(new Error('Backroom is already running.'), { code: 'RUNNING' });
+  try {
+    guard.exec('PRAGMA busy_timeout=0; BEGIN EXCLUSIVE');
+    // Also respect the PID file written by older releases on this boot.
+    const stat = fs.statSync(marker, { throwIfNoEntry: false });
+    if (stat && stat.mtimeMs >= Date.now() - os.uptime() * 1000) {
+      const pid = Number(fs.readFileSync(marker, 'utf8'));
+      if (Number.isSafeInteger(pid) && pid > 0 && pid !== process.pid) {
+        let alive = true;
+        try { process.kill(pid, 0); }
+        catch (error) { alive = error.code === 'EPERM'; }
+        if (alive) throw running();
+      }
     }
+    fs.writeFileSync(marker, String(process.pid));
+  } catch (error) {
+    guard.close();
+    if (error.errcode === 5 || error.errcode === 6) throw running();
+    throw error;
   }
-  throw Object.assign(new Error('Backroom is already running.'), { code: 'RUNNING' });
+  let released = false;
+  return () => {
+    if (released) return;
+    released = true;
+    try { fs.unlinkSync(marker); } catch { /* already gone */ }
+    guard.close();
+  };
 }
-/** After a reboot Windows can reuse the old process number for another program, so ask the port who is really there. */
+
 async function answering(port) { try { const r = await fetch(`http://127.0.0.1:${port}/api/status`, { signal: AbortSignal.timeout(2500) }); return (await r.json()).app === 'backroom'; } catch { return false; } }
 
 /** On a home server: give the server's own browser its key, and fill in what the installer already knows. */
@@ -36,8 +58,7 @@ export async function startApp({ dir = process.env.BACKROOM_DATA || path.join(RO
   dir = path.resolve(dir); fs.mkdirSync(dir, { recursive: true, mode: 0o700 }); // new data folders are private to this account
   const logFile = path.join(dir, 'backroom.log');
   const log = (what, e) => { const line = `${new Date().toISOString()} ${what}: ${e?.stack || e}\n`; try { if (fs.statSync(logFile, { throwIfNoEntry: false })?.size > 5e6) fs.renameSync(logFile, logFile + '.old'); fs.appendFileSync(logFile, line); } catch { /* disk full: the console still has it */ } console.error(line.trim()); };
-  let unlock;
-  try { unlock = lock(dir); } catch (e) { if (e.code !== 'RUNNING' || !e.pid || await answering(port)) throw e; fs.rmSync(path.join(dir, 'running.lock'), { force: true }); unlock = lock(dir); }
+  const unlock = lock(dir);
   const app = { dir, log, unlock, version: VERSION, practiceCtx: null };
   const open = practice => { const c = new Context({ dir: path.join(dir, practice ? 'practice' : 'real'), practice }); c.version = VERSION; c.onError = e => log(practice ? 'Practice background work' : 'Background work', e); if (background) c.start(); return c; };
   try {

@@ -15,7 +15,7 @@ const cols = row => { const k = Object.keys(row); for (const x of k) if (!/^\w+$
 /** Small wrapper over Node's built-in SQLite: prepared-statement cache, safe inserts/updates and nested transactions. */
 export class DB {
   constructor(file) {
-    this.file = file; this.cache = new Map(); this.depth = 0; this.open();
+    this.file = file; this.cache = new Map(); this.depth = 0; this.pending = []; this.open();
   }
   open() {
     this.raw = new DatabaseSync(this.file);
@@ -35,12 +35,34 @@ export class DB {
     const k = cols(row); if (!k.length) return 0;
     return Number(this.run(`UPDATE ${table} SET ${k.map(x => `${x}=?`).join(',')} WHERE ${key}=?`, ...k.map(x => safe(x, row[x])), id).changes);
   }
+  // Savepoints share the outer transaction's delivery queue. Discard only the
+  // callbacks added inside a failed savepoint, even if its caller recovers.
+  afterCommit(fn) {
+    if (this.depth) this.pending.push(fn);
+    else fn();
+  }
   tx(fn) {
-    const name = `sp${this.depth++}`, top = this.depth === 1;
+    const top = this.depth === 0, name = `sp${this.depth}`, start = this.pending.length;
     this.raw.exec(top ? 'BEGIN IMMEDIATE' : `SAVEPOINT ${name}`);
-    try { const r = fn(); if (r instanceof Promise) throw new Error('Transactions must be synchronous'); this.raw.exec(top ? 'COMMIT' : `RELEASE ${name}`); return r; }
-    catch (e) { this.raw.exec(top ? 'ROLLBACK' : `ROLLBACK TO ${name}; RELEASE ${name}`); throw e; }
-    finally { this.depth--; }
+    this.depth++;
+    let result;
+    try {
+      result = fn();
+      if (result instanceof Promise) throw new Error('Transactions must be synchronous');
+      this.raw.exec(top ? 'COMMIT' : `RELEASE ${name}`);
+    } catch (error) {
+      this.pending.length = start;
+      this.raw.exec(top ? 'ROLLBACK' : `ROLLBACK TO ${name}; RELEASE ${name}`);
+      throw error;
+    } finally {
+      this.depth--;
+    }
+    if (top) {
+      for (const callback of this.pending.splice(0)) {
+        try { callback(); } catch (error) { console.error('After commit', error); }
+      }
+    }
+    return result;
   }
   /** Apply numbered .sql files once each, in order, each inside its own transaction. */
   migrate(dir = MIG) {

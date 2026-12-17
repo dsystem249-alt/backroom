@@ -61,13 +61,29 @@ Every rule is a switch with plain settings. Removing sold items is on from the s
 
 **Analytics**: *Gross sales* is what buyers paid. *Net profit* is what's left after fees, item cost, postage, refunds and expenses. Unpaid, canceled and refunded sales aren't counted. Click a bar or row to see the orders behind it.
 
-**Expenses**: record supplies, mileage and subscriptions, and attach receipts. **Tax summary** totals the year. **Payout check** finds orders where the money doesn't match.
+Use **Expenses** to record supplies, mileage and subscriptions, and attach receipts. Set up regular costs once in **Recurring**. **Payout check** finds orders where the money doesn’t match.
+
+## Taxes
+
+Backroom uses your existing records. You don’t have to mark sales for taxes or enter them twice. Outside expenses and trips still need to be recorded. Check the mileage rate in Settings before entering trips.
+
+1. Choose **More → Taxes** on the seller’s phone or **Taxes** on the admin screen. Select a year.
+2. Open **Records to check** if it appears. You can fill in a missing cost per item, enter zero for a free item, confirm fees or refund dates against a statement, and attach receipts. These checks stay here without sending reminders.
+3. Choose **Save summary** or **Print**. An admin can choose **Download tax folder** for a ZIP with the summary, payments, items sold, refunds, payouts, inventory purchases and expenses, plus any saved expense receipts. Keep the download private. Notes and receipts can contain personal details.
+
+### How to read the totals
+
+- Gross receipts include buyer-paid shipping. Sales tax is shown separately. Payments use the paid date when available, otherwise the sale date. Payouts are listed separately so a deposit doesn’t count twice.
+- Refunds use the date Backroom recorded them until you confirm the actual date. Older orders may have only one combined refund amount. The report assumes a full refund credits the fees. Check fee credits, taxes and partial refunds against your statements.
+- Item costs are counted per unit. Returning a shipped item to stock reverses its cost in the year of the return. The report skips inventory expenses and only counts logged postage or marketplace fees above the amounts already on orders for that year.
+- Inventory snapshots start with this upgrade. Earlier balances stay blank when unknown. The inventory file shows current quantities. Items without purchase dates appear in the year added with a blank purchase date. The purchase estimate uses only dated items and their recorded quantities and costs.
+- Profit is an estimate from recorded activity. Review it alongside your statements before using it for tax preparation. Backroom does not calculate tax due or file a return.
 
 ## Undo and recover
 
 - Most edits show **Undo**. Older ones are in **Activity**.
 - Archived items are under **Inventory, Archived**.
-- **Settings, Backups** goes back to an earlier day. Your current data is saved first.
+- **Settings, Backups** goes back to an earlier day. Your current data is saved first. Check the marketplace before retrying any restored listing tasks.
 - Backroom backs up every night. Set a second folder on another drive.
 
 ## If something looks wrong

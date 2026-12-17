@@ -1,6 +1,6 @@
 {
   "name": "backroom",
-  "version": "3.0.0",
+  "version": "3.1.0",
   "description": "Local-first command center for independent resellers",
   "type": "module",
   "private": true,

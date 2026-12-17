@@ -1,4 +1,4 @@
-import { AppError, J, cents, nowIso, addMs, normText, parseDate, similarity, money, token, DAY } from '../lib/util.js';
+import { AppError, J, cents, nowIso, addMs, normText, parseDate, similarity, money, token, sha256, DAY } from '../lib/util.js';
 import { MARKETS } from './markets.js';
 import { fees } from './pricing.js';
 
@@ -42,17 +42,80 @@ export class Orders {
   }
 
   /* ---------- stock ---------- */
-  /** Take stock for one order line. Runs inside a transaction, so two sales can never both claim the last unit. */
-  claim(line) {
-    if (!line.item_id) { this.db.update('order_items', line.id, { state: 'unmatched' }); return 'unmatched'; } const it = this.ctx.inventory.row(line.item_id);
-    if (it.quantity - it.reserved >= line.quantity) { this.db.update('items', it.id, { reserved: it.reserved + line.quantity, updated_at: nowIso() }); this.db.update('order_items', line.id, { state: 'reserved', unit_cost: line.unit_cost || it.purchase_cost }); return 'reserved'; }
-    this.db.update('order_items', line.id, { state: 'oversold', unit_cost: line.unit_cost || it.purchase_cost }); return 'oversold';
+  updateStock(item, changes) {
+    this.db.update('items', item.id, { ...changes, version: item.version + 1, updated_at: nowIso() });
   }
-  shipLine(l) { const it = this.ctx.inventory.row(l.item_id); this.db.update('items', it.id, { quantity: it.quantity - l.quantity, reserved: it.reserved - l.quantity, sold_count: it.sold_count + l.quantity, updated_at: nowIso() }); this.db.update('order_items', l.id, { state: 'shipped' }); }
-  releaseLine(l) { if (l.state === 'reserved') { const it = this.ctx.inventory.row(l.item_id); this.db.update('items', it.id, { reserved: it.reserved - l.quantity, updated_at: nowIso() }); } this.db.update('order_items', l.id, { state: 'released' }); }
-  /** New stock goes to the oldest oversold order first. */
+  claim(line) {
+    if (!line.item_id) {
+      this.db.update('order_items', line.id, { state: 'unmatched' });
+      return 'unmatched';
+    }
+    const item = this.ctx.inventory.row(line.item_id);
+    const enough = item.quantity - item.reserved >= line.quantity;
+    if (enough) this.updateStock(item, { reserved: item.reserved + line.quantity });
+    const state = enough ? 'reserved' : 'oversold';
+    this.db.update('order_items', line.id, { state, unit_cost: line.cost_verified ? line.unit_cost : line.unit_cost || item.purchase_cost });
+    return state;
+  }
+  shipLine(line) {
+    const item = this.ctx.inventory.row(line.item_id);
+    this.updateStock(item, {
+      quantity: item.quantity - line.quantity,
+      reserved: item.reserved - line.quantity,
+      sold_count: item.sold_count + line.quantity
+    });
+    this.db.update('order_items', line.id, { state: 'shipped' });
+  }
+  releaseLine(line) {
+    if (line.state === 'reserved') {
+      const item = this.ctx.inventory.row(line.item_id);
+      this.updateStock(item, { reserved: item.reserved - line.quantity });
+    }
+    this.db.update('order_items', line.id, { state: 'released' });
+  }
+  /** An order may already have shipped elsewhere while stock was missing here. */
   reallocate(itemId) {
-    for (const l of this.db.all(`SELECT oi.* FROM order_items oi JOIN orders o ON o.id=oi.order_id WHERE oi.item_id=? AND oi.state='oversold' AND o.order_status NOT IN ${DEAD} ORDER BY o.sold_at, oi.id`, itemId)) if (this.claim(l) === 'reserved') { this.event(l.order_id, 'Stock found', 'This order can ship now'); this.ctx.notify.resolve(`oversold:${l.order_id}`); this.ctx.emit('orders'); }
+    const waiting = this.db.all(`SELECT oi.*, o.fulfillment_status FROM order_items oi
+      JOIN orders o ON o.id=oi.order_id WHERE oi.item_id=? AND oi.state='oversold'
+      AND o.order_status NOT IN ${DEAD} ORDER BY o.sold_at, oi.id`, itemId);
+    for (const line of waiting) {
+      if (this.claim(line) !== 'reserved') continue;
+      const shipped = RANK[line.fulfillment_status] >= 5;
+      if (shipped) this.shipLine(line);
+      this.event(line.order_id, 'Stock found', shipped ? 'Counted against the earlier shipment' : 'Reserved for this order');
+      if (!this.lines(line.order_id).some(l => l.state === 'oversold')) {
+        this.ctx.notify.resolve(`oversold:${line.order_id}`);
+      }
+      this.ctx.emit('orders');
+    }
+  }
+  /** Repair inconsistent v3 reservations once, including after an old backup is restored. */
+  reconcileStock() {
+    if (this.ctx.settings.raw('stock_reconciled_v3')) return;
+    this.db.tx(() => {
+      const affected = this.db.all(`SELECT DISTINCT o.* FROM orders o JOIN order_items oi ON oi.order_id=o.id
+        WHERE (oi.state='reserved' AND o.fulfillment_status IN ('shipped','in_transit','delivered','exception'))
+        OR (oi.state IN ('reserved','oversold','unmatched') AND o.payment_status='refunded'
+            AND o.fulfillment_status IN ('awaiting_payment','ready','packing','packed','label_created'))`);
+      const items = new Set();
+      for (const order of affected) {
+        const shipped = RANK[order.fulfillment_status] >= 5;
+        for (const line of this.lines(order.id)) {
+          if (!['reserved', 'oversold', 'unmatched'].includes(line.state)) continue;
+          if (shipped && line.state === 'reserved') this.shipLine(line);
+          if (!shipped) this.releaseLine(line);
+          if (line.item_id) items.add(line.item_id);
+        }
+        if (!shipped) {
+          this.set(order.id, { order_status: 'canceled', payout_status: 'not_eligible', ship_by: null });
+          this.ctx.listings.markRestorable(order.id);
+          this.settleNotes(order.id);
+        }
+        this.event(order.id, 'Reconciled stock', shipped ? 'Shipment counted' : 'Refund released the reservation');
+      }
+      for (const item of items) this.reallocate(item);
+      this.ctx.settings.setRaw('stock_reconciled_v3', true);
+    });
   }
   findItem(mp, line) {
     if (line.item_id) return { item_id: line.item_id, listing: line.listing_id ? this.db.get('SELECT * FROM listings WHERE id=?', line.listing_id) : this.ctx.listings.open(line.item_id, mp) };
@@ -61,30 +124,65 @@ export class Orders {
   }
 
   /* ---------- new and changed orders ---------- */
-  ingest(mp, n, { importId = null, history = false, quiet = false } = {}) {
+  ingest(mp, n, { importId = null, history = false, quiet = false, manual = false } = {}) {
     if (!MARKETS[mp]) throw new AppError('Unknown marketplace'); if (!n.external_id) throw new AppError('An order needs an order number.');
     return this.db.tx(() => {
       const ext = String(n.external_id), ex = this.db.get('SELECT * FROM orders WHERE marketplace=? AND external_id=?', mp, ext); if (ex) return { order: this.merge(ex, n), created: false };
-      const found = (n.lines || []).map(l => ({ ...l, ...this.findItem(mp, l), quantity: Math.max(1, +l.quantity || 1), unit_price: l.unit_price || 0 })), twin = !ext.startsWith('M-') && !history && this.manualTwin(mp, n, found);
+      const found = (n.lines || []).map(line => {
+        const quantity = Number(line.quantity ?? 1);
+        if (!Number.isSafeInteger(quantity) || quantity < 1) throw new AppError('Quantity must be a positive whole number.');
+        return { ...line, ...this.findItem(mp, line), quantity, unit_price: line.unit_price ?? 0 };
+      });
+      const twin = !manual && !history && this.manualTwin(mp, n, found);
       if (twin) { this.set(twin.id, { external_id: ext, url: n.url || twin.url }, 'Matched to the marketplace order', ext); return { order: this.merge(this.row(twin.id), n), created: false, matched: true }; }
-      const now = nowIso(), sold = parseDate(n.sold_at) || now, canceled = n.order_status === 'canceled', pay = n.payment_status || (n.paid_at ? 'confirmed' : 'awaiting'), paid = ['confirmed', 'partially_refunded', 'refunded'].includes(pay);
-      const subtotal = n.subtotal ?? found.reduce((t, l) => t + l.unit_price * l.quantity, 0), f = fees(this.ctx.pricing.rule(mp), subtotal, n.shipping_charged || 0, { local: n.local }), est = !n.fees_known; let ful = n.fulfillment_status || (paid ? 'ready' : 'awaiting_payment'); if (paid && ful === 'awaiting_payment') ful = 'ready'; if (!paid && RANK[ful] < 5) ful = 'awaiting_payment';
-      const days = this.ctx.settings.get('listing').handlingDays ?? MARKETS[mp].handlingDays, shipped = RANK[ful] >= 5, status = canceled ? 'canceled' : ['return_requested', 'returned', 'disputed', 'completed'].includes(n.order_status) ? n.order_status : history ? 'completed' : !paid ? 'reserved' : ful === 'delivered' ? 'completed' : shipped ? 'sold' : 'new';
+      const now = nowIso(), sold = parseDate(n.sold_at) || now, pay = n.payment_status || (n.paid_at ? 'confirmed' : 'awaiting'), paid = ['confirmed', 'partially_refunded', 'refunded'].includes(pay);
+      const subtotal = n.subtotal ?? found.reduce((t, l) => t + l.unit_price * l.quantity, 0), f = fees(this.ctx.pricing.rule(mp), subtotal, n.shipping_charged || 0, { local: n.local }), est = !n.fees_known && mp !== 'other'; let ful = n.fulfillment_status || (paid ? 'ready' : 'awaiting_payment'); if (paid && ful === 'awaiting_payment') ful = 'ready'; if (!paid && RANK[ful] < 5) ful = 'awaiting_payment';
+      const days = this.ctx.settings.get('listing').handlingDays ?? MARKETS[mp].handlingDays;
+      const shipped = RANK[ful] >= 5;
+      const fullyRefunded = pay === 'refunded' || (n.refunded > 0 && n.refunded >= subtotal + (n.shipping_charged || 0));
+      const canceled = n.order_status === 'canceled' || (fullyRefunded && !shipped);
+      const returned = !canceled && (n.order_status === 'returned' || fullyRefunded);
+      const skipStock = history || canceled || (returned && !shipped);
+      let status = 'new';
+      if (canceled) status = 'canceled';
+      else if (returned) status = 'returned';
+      else if (['return_requested', 'disputed', 'completed'].includes(n.order_status)) status = n.order_status;
+      else if (history || ful === 'delivered') status = 'completed';
+      else if (!paid) status = 'reserved';
+      else if (shipped) status = 'sold';
       const id = this.db.insert('orders', {
-        marketplace: mp, external_id: ext, buyer: n.buyer || '', ship_to: n.ship_to || '', order_status: status, payment_status: pay, fulfillment_status: ful, payout_status: canceled || !paid ? 'not_eligible' : n.payout_status || (n.payout_at ? 'received' : 'pending'), sold_at: sold, paid_at: paid ? parseDate(n.paid_at) || sold : null,
-        ship_by: parseDate(n.ship_by) || (shipped || !days ? null : addMs(days * DAY, paid ? parseDate(n.paid_at) || sold : sold)), shipped_at: shipped ? parseDate(n.shipped_at) || sold : null, delivered_at: ful === 'delivered' ? parseDate(n.delivered_at) || sold : null, completed_at: status === 'completed' ? now : null, canceled_at: canceled ? now : null, carrier: n.carrier || '', tracking: n.tracking || '', subtotal, shipping_charged: n.shipping_charged || 0, discount: n.discount || 0, tax: n.tax || 0,
-        marketplace_fee: n.marketplace_fee ?? (est ? f.marketplace : 0), processing_fee: n.processing_fee ?? (est && n.marketplace_fee == null ? f.processing : 0), fees_estimated: est && n.marketplace_fee == null ? 1 : 0, shipping_cost: n.shipping_cost || 0, other_cost: n.other_cost || 0, refunded: n.refunded || 0, payout_amount: n.payout_amount ?? null, payout_at: parseDate(n.payout_at), notes: n.notes || '', url: n.url || null, meta: n.meta || {}, import_id: importId, created_at: now, updated_at: now
+        marketplace: mp, external_id: ext, buyer: n.buyer || '', ship_to: n.ship_to || '', order_status: status, payment_status: fullyRefunded ? 'refunded' : pay, fulfillment_status: ful, payout_status: canceled || returned || !paid ? 'not_eligible' : n.payout_status || (n.payout_at ? 'received' : 'pending'), sold_at: sold, paid_at: paid ? parseDate(n.paid_at) || sold : null,
+        ship_by: canceled || returned ? null : parseDate(n.ship_by) || (shipped || !days ? null : addMs(days * DAY, paid ? parseDate(n.paid_at) || sold : sold)), shipped_at: shipped ? parseDate(n.shipped_at) || sold : null, delivered_at: ful === 'delivered' ? parseDate(n.delivered_at) || sold : null, completed_at: status === 'completed' ? now : null, canceled_at: canceled ? now : null, carrier: n.carrier || '', tracking: n.tracking || '', subtotal, shipping_charged: n.shipping_charged || 0, discount: n.discount || 0, tax: n.tax || 0,
+        marketplace_fee: n.marketplace_fee ?? (est ? f.marketplace : 0), processing_fee: n.processing_fee ?? (est && n.marketplace_fee == null ? f.processing : 0), fees_estimated: est && n.marketplace_fee == null ? 1 : 0, shipping_cost: n.shipping_cost || 0, other_cost: n.other_cost || 0, refunded: fullyRefunded ? Math.max(n.refunded || 0, subtotal + (n.shipping_charged || 0)) : n.refunded || 0, payout_amount: n.payout_amount ?? null, payout_at: parseDate(n.payout_at), notes: n.notes || '', url: n.url || null, meta: n.meta || {}, import_id: importId, created_at: now, updated_at: now
       });
       this.event(id, history ? 'Added from past sales' : 'Sale recorded', paid ? 'Payment confirmed' : 'Not paid yet'); let over = false, un = false; const touched = new Set();
       for (const l of found) {
-        const it = l.item_id && this.ctx.inventory.row(l.item_id), lid = this.db.insert('order_items', { order_id: id, item_id: l.item_id, listing_id: l.listing?.id || null, title: l.title || it?.title || '', quantity: l.quantity, unit_price: l.unit_price, unit_cost: l.unit_cost ?? it?.purchase_cost ?? 0, state: canceled ? 'released' : 'history' }); if (history || canceled) continue;
+        const it = l.item_id && this.ctx.inventory.row(l.item_id), lid = this.db.insert('order_items', { order_id: id, item_id: l.item_id, listing_id: l.listing?.id || null, title: l.title || it?.title || '', quantity: l.quantity, unit_price: l.unit_price, unit_cost: l.unit_cost ?? it?.purchase_cost ?? 0, state: canceled || (returned && !shipped) ? 'released' : 'history' });
+        if (skipStock) continue;
         const st = this.claim(this.db.get('SELECT * FROM order_items WHERE id=?', lid)); if (st === 'oversold') over = true; if (st === 'unmatched') un = true; if (st === 'reserved' && shipped) this.shipLine(this.db.get('SELECT * FROM order_items WHERE id=?', lid)); if (l.item_id) touched.add(l.item_id); if (l.listing) this.soldHere(l.listing, l.quantity, id, paid);
       }
-      this.ctx.audit.log('sale', 'orders', id, `${history ? 'Added past sale' : 'New sale'} on ${name(mp)}`, { actor: importId ? 'import' : ext.startsWith('M-') ? 'you' : name(mp) }); if (!history && !canceled) { for (const i of touched) this.ctx.listings.syncItem(i, { orderId: id, sale: true }); if (!quiet) this.announce(this.row(id), { over, un }); } this.ctx.emit('orders'); this.ctx.emit('items'); return { order: this.get(id), created: true, oversold: over, unmatched: un };
+      this.ctx.audit.log('sale', 'orders', id, `${history ? 'Added past sale' : 'New sale'} on ${name(mp)}`, { actor: importId ? 'import' : ext.startsWith('M-') ? 'you' : name(mp) }); if (!skipStock) { for (const i of touched) this.ctx.listings.syncItem(i, { orderId: id, sale: true }); if (!quiet && !returned) this.announce(this.row(id), { over, un }); } this.ctx.emit('orders'); this.ctx.emit('items'); return { order: this.get(id), created: true, oversold: over, unmatched: un };
     });
   }
-  /** A sale typed in by hand, then reported by the marketplace, is one sale. Only an unambiguous match is joined. */
-  manualTwin(mp, n, found) { const ids = found.map(l => l.item_id).filter(Boolean); if (!ids.length) return null; const at = parseDate(n.sold_at) || nowIso(), c = this.db.all(`SELECT DISTINCT o.* FROM orders o JOIN order_items oi ON oi.order_id=o.id WHERE o.marketplace=? AND o.external_id LIKE 'M-%' AND o.order_status!='canceled' AND oi.item_id IN (${ids.map(() => '?')}) AND o.sold_at BETWEEN ? AND ?`, mp, ...ids, addMs(-7 * DAY, at), addMs(7 * DAY, at)); return c.length === 1 ? c[0] : null; }
+  /** Without an order number, only reconcile the exact listing the seller closed.
+   * A shared SKU, title, or one matching line in a bundle cannot identify a sale. */
+  manualTwin(mp, n, found) {
+    if (found.length !== 1 || !found[0].external_listing_id) return null;
+    const line = found[0], listing = line.listing;
+    if (!listing || !['sold', 'reserved'].includes(listing.status)) return null;
+    const orderId = J(listing.meta).sold_order;
+    if (!orderId) return null;
+    const order = this.db.get(`SELECT * FROM orders WHERE id=? AND marketplace=?
+      AND external_id GLOB 'M-*' AND order_status NOT IN ${DEAD}`, orderId, mp);
+    if (!order || order.subtotal !== (n.subtotal ?? line.quantity * line.unit_price)) return null;
+    if (order.buyer && n.buyer && order.buyer.trim().toLowerCase() !== String(n.buyer).trim().toLowerCase()) return null;
+    const sold = parseDate(n.sold_at) || nowIso();
+    if (Math.abs(Date.parse(sold) - Date.parse(order.sold_at)) > DAY) return null;
+    const lines = this.lines(order.id);
+    if (lines.length !== 1 || lines[0].listing_id !== listing.id || lines[0].item_id !== line.item_id ||
+        lines[0].quantity !== line.quantity || lines[0].unit_price !== line.unit_price) return null;
+    return order;
+  }
   /** The marketplace already lowered its own count when it sold there. */
   soldHere(l0, n, orderId, paid) {
     const LS = this.ctx.listings, l = LS.row(l0.id); if (['sold', 'draft'].includes(l.status)) return; const left = Math.max(0, (l.live_quantity ?? 1) - n); LS.meta(l.id, { sold_order: orderId });
@@ -106,25 +204,108 @@ export class Orders {
     const id = o.id, p = {}; if (o.order_status === 'canceled') return this.get(id); for (const k of ['buyer', 'ship_to', 'url']) if (n[k] && n[k] !== o[k]) p[k] = n[k]; if (n.tracking && !o.tracking) { p.tracking = n.tracking; p.carrier = n.carrier || o.carrier; }
     if (n.fees_known) { if (n.marketplace_fee != null) p.marketplace_fee = n.marketplace_fee; if (n.processing_fee != null) p.processing_fee = n.processing_fee; else if (o.fees_estimated) p.processing_fee = 0; p.fees_estimated = 0; } for (const k of ['subtotal', 'shipping_charged', 'discount', 'tax']) if (n[k] != null && n[k] !== o[k]) p[k] = n[k]; if (n.shipping_cost && !o.shipping_cost) p.shipping_cost = n.shipping_cost; if (n.ship_by && RANK[o.fulfillment_status] < 5) p.ship_by = parseDate(n.ship_by);
     const ch = Object.keys(p).filter(k => String(p[k]) !== String(o[k] ?? '')); if (ch.length) this.set(id, Object.fromEntries(ch.map(k => [k, p[k]])));
-    if (n.order_status === 'canceled') { if (RANK[o.fulfillment_status] < 5) this.cancel(id, { by: name(o.marketplace) }); else this.refund(id, { amount: this.row(id).subtotal + this.row(id).shipping_charged - o.refunded }); return this.get(id); }
+    if (n.order_status === 'canceled') {
+      if (RANK[o.fulfillment_status] < 5) return this.cancel(id, { by: name(o.marketplace) });
+      const current = this.row(id);
+      const remaining = current.subtotal + current.shipping_charged - current.refunded;
+      if (remaining > 0 && current.payment_status !== 'refunded') {
+        this.refund(id, { amount: remaining, by: name(o.marketplace) });
+      }
+      return this.get(id);
+    }
     if (['confirmed', 'partially_refunded', 'refunded'].includes(n.payment_status) && ['awaiting', 'pending', 'failed'].includes(o.payment_status)) this.pay(id, { at: n.paid_at, by: name(o.marketplace) }); else if (['pending', 'failed'].includes(n.payment_status) && ['awaiting', 'pending', 'failed'].includes(o.payment_status) && n.payment_status !== o.payment_status) this.set(id, { payment_status: n.payment_status }, n.payment_status === 'failed' ? 'Payment failed' : 'Payment is processing');
     const c = this.row(id), r = RANK[n.fulfillment_status] ?? 0; if (r >= 5 && RANK[c.fulfillment_status] < 5) { if (c.payment_status === 'confirmed' || c.payment_status === 'partially_refunded') this.ship(id, { carrier: n.carrier, tracking: n.tracking, at: n.shipped_at, push: false, force: true, by: name(o.marketplace) }); }
     if (r === 7 && RANK[this.row(id).fulfillment_status] !== 7 && RANK[this.row(id).fulfillment_status] >= 5) this.deliver(id, { at: n.delivered_at }); else if (r === 6 && this.row(id).fulfillment_status !== n.fulfillment_status && RANK[this.row(id).fulfillment_status] < 7 && RANK[this.row(id).fulfillment_status] >= 5) this.set(id, { fulfillment_status: n.fulfillment_status }, n.fulfillment_status === 'exception' ? 'Delivery problem' : 'In transit');
-    if ((n.refunded || 0) > this.row(id).refunded) this.refund(id, { amount: n.refunded - this.row(id).refunded, by: name(o.marketplace) });
+    const current = this.row(id);
+    const refunded = n.payment_status === 'refunded'
+      ? Math.max(n.refunded || 0, current.subtotal + current.shipping_charged)
+      : n.refunded || 0;
+    if (refunded > current.refunded) this.refund(id, { amount: refunded - current.refunded, by: name(o.marketplace) });
     if (['return_requested', 'disputed'].includes(n.order_status) && !this.db.get("SELECT 1 x FROM cases WHERE order_id=? AND status='open'", id) && !this.db.get('SELECT 1 x FROM cases WHERE order_id=? AND kind=?', id, n.order_status === 'disputed' ? 'dispute' : 'return')) this.openCase(id, { kind: n.order_status === 'disputed' ? 'dispute' : 'return', reason: n.case_reason || '' });
     if (n.payout_status && n.payout_status !== this.row(id).payout_status && this.row(id).payout_status !== 'received' && this.row(id).payout_status !== 'not_eligible') this.payout(id, { status: n.payout_status, amount: n.payout_amount, at: n.payout_at }); return this.get(id);
   }
   /** A sale entered by hand: in person, or on a marketplace Backroom can't read. */
   create(b) {
-    const mp = b.marketplace || 'other', lines = b.lines?.length ? b.lines : [{ item_id: b.item_id, title: b.title, quantity: b.quantity, unit_price: b.price ?? b.unit_price }]; for (const l of lines) { l.unit_price = cents(l.unit_price, 'Sale price', { nullable: false }); l.quantity = Math.max(1, Math.floor(+l.quantity || 1)); }
-    if (!b.allow_oversell) for (const l of lines) if (l.item_id) { const it = this.ctx.inventory.row(l.item_id); if (it.quantity - it.reserved < l.quantity) throw new AppError(`Only ${it.quantity - it.reserved} of ${it.title} ${it.quantity - it.reserved === 1 ? 'is' : 'are'} available.`, 409, { code: 'unavailable' }); }
-    const paid = b.paid !== false, m = {}; for (const k of ['shipping_charged', 'shipping_cost', 'discount', 'tax', 'other_cost']) m[k] = cents(b[k], 'Amount') ?? 0; const fee = cents(b.marketplace_fee, 'Fee'), proc = cents(b.processing_fee, 'Fee'), now = nowIso(); if (mp !== 'other' && b.external_id && this.db.get('SELECT 1 x FROM orders WHERE marketplace=? AND external_id=?', mp, String(b.external_id))) throw new AppError('That order number is already recorded.', 409, { code: 'exists' });
-    const r = this.ingest(mp, { ...m, external_id: b.external_id || `M-${token(6)}`, buyer: b.buyer, ship_to: b.ship_to, sold_at: b.sold_at || now, paid_at: paid ? b.paid_at || b.sold_at || now : null, payment_status: paid ? 'confirmed' : 'awaiting', ship_by: b.ship_by, notes: b.notes, url: b.url, local: b.local, marketplace_fee: fee ?? undefined, processing_fee: fee != null ? proc ?? 0 : proc ?? undefined, lines }, { quiet: mp === 'other' });
-    if (b.handed_over || b.shipped) { this.ship(r.order.id, { push: false, shipping_cost: m.shipping_cost, carrier: b.carrier, tracking: b.tracking, at: b.sold_at }); if (b.handed_over) { this.deliver(r.order.id); if (paid && mp === 'other') this.payout(r.order.id, { status: 'received', at: b.sold_at, quiet: true }); } } return this.get(r.order.id);
+    return this.db.tx(() => {
+      const requestId = b.request_id;
+      let fingerprint;
+      if (requestId != null) {
+        if (typeof requestId !== 'string' || !/^[a-zA-Z0-9_-]{16,80}$/.test(requestId)) {
+          throw new AppError('Invalid sale request number.');
+        }
+        fingerprint = sha256(JSON.stringify(b));
+        const saved = this.db.get('SELECT * FROM sale_requests WHERE request_id=?', requestId);
+        if (saved) {
+          if (saved.fingerprint !== fingerprint) {
+            throw new AppError('The earlier sale was saved. Open it to make changes.', 409, { code: 'exists', order_id: saved.order_id });
+          }
+          return this.get(saved.order_id);
+        }
+      }
+      const mp = b.marketplace || 'other', paid = b.paid !== false;
+      const externalId = String(b.external_id || '').trim();
+      if (externalId) {
+        const existing = this.db.get('SELECT id FROM orders WHERE marketplace=? AND external_id=?', mp, externalId);
+        if (existing) throw new AppError('That order number is already recorded.', 409, { code: 'exists', order_id: existing.id });
+      }
+      if ((b.handed_over || b.shipped) && !paid) {
+        throw new AppError('Confirm payment before marking the order as handed over.', 409, { code: 'unpaid' });
+      }
+
+      const input = b.lines?.length ? b.lines : [{
+        item_id: b.item_id, title: b.title, quantity: b.quantity, unit_price: b.price ?? b.unit_price
+      }];
+      const totals = new Map();
+      const lines = input.map(line => {
+        const quantity = Number(line.quantity ?? 1);
+        if (!Number.isSafeInteger(quantity) || quantity < 1) throw new AppError('Quantity must be a positive whole number.');
+        const unit_price = cents(line.unit_price, 'Sale price', { nullable: false });
+        const item_id = line.item_id == null ? null : Number(line.item_id);
+        if (item_id != null) {
+          if (!Number.isSafeInteger(item_id) || item_id < 1) throw new AppError('Choose an inventory item.');
+          totals.set(item_id, (totals.get(item_id) || 0) + quantity);
+        }
+        return { ...line, item_id, unit_price, quantity };
+      });
+      for (const [id, quantity] of totals) {
+        const item = this.ctx.inventory.row(id), available = item.quantity - item.reserved;
+        if (quantity <= available) continue;
+        if (!b.allow_oversell) {
+          throw new AppError(`Only ${available} of ${item.title} ${available === 1 ? 'is' : 'are'} available.`, 409, { code: 'unavailable' });
+        }
+        if (b.handed_over || b.shipped) {
+          throw new AppError('Add the missing stock first, or turn off “Already handed over” to save this as an unfilled order.', 409, { code: 'oversold' });
+        }
+      }
+
+      const amounts = {};
+      for (const key of ['shipping_charged', 'shipping_cost', 'discount', 'tax', 'other_cost']) {
+        amounts[key] = cents(b[key], 'Amount') ?? 0;
+      }
+      const fee = cents(b.marketplace_fee, 'Fee'), processing = cents(b.processing_fee, 'Fee');
+      const sold = b.sold_at || nowIso();
+      const { order } = this.ingest(mp, {
+        ...amounts, external_id: externalId || `M-${token(6)}`, buyer: b.buyer, ship_to: b.ship_to,
+        sold_at: sold, paid_at: paid ? b.paid_at || sold : null, payment_status: paid ? 'confirmed' : 'awaiting',
+        ship_by: b.ship_by, notes: b.notes, url: b.url, local: b.local,
+        marketplace_fee: fee ?? undefined, processing_fee: processing ?? (fee != null ? 0 : undefined), lines
+      }, { quiet: mp === 'other', manual: true });
+      if (b.handed_over || b.shipped) {
+        this.ship(order.id, { push: false, shipping_cost: amounts.shipping_cost, carrier: b.carrier, tracking: b.tracking, at: b.sold_at });
+        if (b.handed_over) {
+          this.deliver(order.id);
+          if (mp === 'other') this.payout(order.id, { status: 'received', at: b.sold_at, quiet: true });
+        }
+      }
+      if (requestId) this.db.insert('sale_requests', { request_id: requestId, fingerprint, order_id: order.id });
+      return this.get(order.id);
+    });
   }
   patch(id, b) {
     return this.db.tx(() => {
-      const o = this.row(id), p = {}; for (const k of ['notes', 'carrier', 'tracking', 'buyer', 'ship_to', 'label_url', 'label_file', 'url']) if (b[k] !== undefined) p[k] = String(b[k] ?? '').slice(0, 10000); for (const k of ['label_url', 'url']) if (p[k] && !/^https?:\/\//i.test(p[k])) throw new AppError('Use a full web address that starts with https://');
+      const o = this.row(id), p = {};
+      if (b.confirm_estimate && !o.fees_estimated) throw new AppError('The fees have already been updated. Refresh the report.', 409);
+      for (const k of ['notes', 'carrier', 'tracking', 'buyer', 'ship_to', 'label_url', 'label_file', 'url']) if (b[k] !== undefined) p[k] = String(b[k] ?? '').slice(0, 10000); for (const k of ['label_url', 'url']) if (p[k] && !/^https?:\/\//i.test(p[k])) throw new AppError('Use a full web address that starts with https://');
       for (const k of ['shipping_cost', 'marketplace_fee', 'processing_fee', 'other_cost', 'shipping_charged', 'tax', 'discount', 'subtotal']) if (b[k] !== undefined) p[k] = cents(b[k], 'Amount') ?? 0; if (p.marketplace_fee !== undefined || p.processing_fee !== undefined) p.fees_estimated = 0; if (b.ship_by !== undefined) p.ship_by = b.ship_by ? parseDate(b.ship_by) : null;
       if (b.fulfillment_status !== undefined && b.fulfillment_status !== o.fulfillment_status) { const s = b.fulfillment_status; if (!(s in RANK) || s === 'awaiting_payment') throw new AppError('Choose a valid shipping step.'); if (o.order_status === 'canceled') throw new AppError('This order was canceled.'); if (RANK[o.fulfillment_status] < 1) throw new AppError('This order isn’t paid yet. Confirm payment before packing it.', 409, { code: 'unpaid' }); if (s === 'shipped') return this.ship(id, b); if (s === 'delivered') return this.deliver(id); const was = RANK[o.fulfillment_status] >= 5, is = RANK[s] >= 5; if (was !== is) throw new AppError(is ? 'Mark it shipped first.' : 'It already shipped, so it can’t go back to packing.'); p.fulfillment_status = s; if (!is && o.order_status === 'new') p.order_status = 'sold'; }
       const ch = Object.keys(p).filter(k => String(p[k] ?? '') !== String(o[k] ?? '')); if (!ch.length) return this.get(id); const after = Object.fromEntries(ch.map(k => [k, p[k]])), before = Object.fromEntries(ch.map(k => [k, o[k]])); this.set(id, after, after.fulfillment_status ? { ready: 'Back to ready', packing: 'Packing', packed: 'Packed', label_created: 'Label created', in_transit: 'In transit', exception: 'Delivery problem' }[after.fulfillment_status] : 'Details edited', ch.filter(k => !k.includes('status')).join(', ').replace(/_/g, ' ')); this.ctx.audit.log('edit', 'orders', id, `Edited order ${o.external_id}`, { before, after, undoable: true }); if (after.ship_by !== undefined) this.settleNotes(id, ['ship_soon', 'ship_overdue']); return this.get(id);
@@ -163,7 +344,8 @@ export class Orders {
     return this.db.tx(() => {
       const o = this.row(id); if (['awaiting', 'pending', 'failed'].includes(o.payment_status)) throw new AppError('This order was never paid, so there’s nothing to refund. Cancel it instead.', 409); const max = o.subtotal + o.shipping_charged + o.tax - o.refunded, a = amount == null || amount === '' ? Math.max(0, o.subtotal + o.shipping_charged - o.refunded) : cents(amount, 'Refund', { nullable: false }); if (a > max) throw new AppError(`The most you can refund is ${money(max)}.`); if (a === 0 && !restock) throw new AppError('Enter a refund amount.'); const total = o.refunded + a, full = total >= o.subtotal + o.shipping_charged, shipped = RANK[o.fulfillment_status] >= 5;
       this.set(id, { refunded: total, payment_status: full ? 'refunded' : total ? 'partially_refunded' : o.payment_status, ...(full && o.payout_status !== 'received' ? { payout_status: 'not_eligible' } : {}), ...(full && (shipped || restock) ? { order_status: 'returned' } : full ? { order_status: 'canceled', canceled_at: nowIso() } : {}) }, full ? 'Refunded in full' : a ? 'Partly refunded' : 'Returned to stock', [a ? money(a) : '', reason].filter(Boolean).join('. '));
-      const items = new Set(); if (restock) for (const l of this.lines(id)) if (l.item_id && l.state === 'shipped') { const it = this.ctx.inventory.row(l.item_id); this.db.update('items', it.id, { quantity: it.quantity + l.quantity, sold_count: Math.max(0, it.sold_count - l.quantity), updated_at: nowIso() }); this.db.update('order_items', l.id, { state: 'returned' }); items.add(l.item_id); } if (full && !shipped) for (const l of this.lines(id)) if (['reserved', 'oversold', 'unmatched'].includes(l.state)) { if (l.item_id) items.add(l.item_id); this.releaseLine(l); }
+      const items = new Set(); if (restock) for (const l of this.lines(id)) if (l.item_id && l.state === 'shipped') { const it = this.ctx.inventory.row(l.item_id); this.updateStock(it, { quantity: it.quantity + l.quantity, sold_count: Math.max(0, it.sold_count - l.quantity) }); this.db.update('order_items', l.id, { state: 'returned', restocked_at: nowIso() }); items.add(l.item_id); } if (full && !shipped) for (const l of this.lines(id)) if (['reserved', 'oversold', 'unmatched'].includes(l.state)) { if (l.item_id) items.add(l.item_id); this.releaseLine(l); }
+      this.ctx.notify.resolve(`return-review:${id}`);
       if (full || restock) { this.settleNotes(id); this.ctx.listings.markRestorable(id); } for (const i of items) this.ctx.listings.syncItem(i); if (a) this.ctx.notify.send('refund', `Refunded ${money(a)}`, { body: `${this.label(o)} on ${name(o.marketplace)}.`, link: this.link(id), key: `refund:${id}:${total}` }); this.ctx.audit.log('refund', 'orders', id, `Refunded ${money(a)} on ${this.label(o)}`, { actor: by }); this.ctx.emit('items'); return this.get(id);
     });
   }
@@ -183,7 +365,7 @@ export class Orders {
     for (const i of ids) try { f(i); out.done++; } catch (e) { if (!(e instanceof AppError)) throw e; out.skipped.push({ id: i, title: this.db.get('SELECT id FROM orders WHERE id=?', i) ? this.label(this.row(i)) : '', reason: e.message }); } return out;
   }
   matchLine(lineId, itemId) {
-    return this.db.tx(() => { const l = this.db.get('SELECT * FROM order_items WHERE id=?', lineId); if (!l) throw new AppError('That order line doesn’t exist.', 404); const o = this.row(l.order_id), it = this.ctx.inventory.row(itemId); if (['reserved', 'shipped'].includes(l.state)) throw new AppError('This is already linked to an item.', 409); const list = this.ctx.listings.open(itemId, o.marketplace); this.db.update('order_items', lineId, { item_id: itemId, listing_id: l.listing_id || list?.id || null, unit_cost: it.purchase_cost, title: l.title || it.title }); this.event(o.id, 'Matched to inventory', it.title); if (['history', 'released', 'returned'].includes(l.state)) { this.ctx.emit('orders'); return this.get(o.id); }
+    return this.db.tx(() => { const l = this.db.get('SELECT * FROM order_items WHERE id=?', lineId); if (!l) throw new AppError('That order line doesn’t exist.', 404); const o = this.row(l.order_id), it = this.ctx.inventory.row(itemId); if (['reserved', 'shipped'].includes(l.state)) throw new AppError('This is already linked to an item.', 409); const list = this.ctx.listings.open(itemId, o.marketplace); this.db.update('order_items', lineId, { item_id: itemId, listing_id: l.listing_id || list?.id || null, unit_cost: l.cost_verified ? l.unit_cost : it.purchase_cost, title: l.title || it.title }); this.event(o.id, 'Matched to inventory', it.title); if (['history', 'released', 'returned'].includes(l.state)) { this.ctx.emit('orders'); return this.get(o.id); }
       const st = this.claim(this.db.get('SELECT * FROM order_items WHERE id=?', lineId)); if (st === 'reserved' && RANK[o.fulfillment_status] >= 5) this.shipLine(this.db.get('SELECT * FROM order_items WHERE id=?', lineId)); if (list) this.soldHere(list, l.quantity, o.id, !!o.paid_at); if (!this.lines(o.id).some(x => x.state === 'unmatched')) this.ctx.notify.resolve(`unmatched:${o.id}`); if (st === 'oversold') this.announce({ ...o, fulfillment_status: 'shipped' }, { over: true }); this.ctx.listings.syncItem(itemId, { orderId: o.id, sale: true }); this.ctx.emit('orders'); this.ctx.emit('items'); return this.get(o.id); });
   }
   /** Best guesses for an unmatched line, for the "Which item sold?" picker. */

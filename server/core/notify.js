@@ -21,7 +21,12 @@ export class Notify {
     const now = nowIso();
     if (key) { const ex = this.db.get('SELECT * FROM notifications WHERE dedupe_key=? AND dismissed_at IS NULL AND resolved_at IS NULL', key); if (ex) { const same = ex.title === title && ex.body === body; this.db.update('notifications', ex.id, { title, body, link, updated_at: now, count: same ? ex.count : ex.count + 1, ...(same ? {} : { read_at: null }) }); if (!same) this.db.run('DELETE FROM notification_people WHERE notification_id=?', ex.id); this.ctx.emit('notifications'); return ex.id; } }
     const id = this.db.insert('notifications', { category, priority, title, body, link, dedupe_key: key, created_at: now, updated_at: now, delivered: 'app' });
-    this.ctx.emit('notifications', { id, category, priority, title, body, link }); this.deliver(id, pref, c, priority).catch(() => {}); return id;
+    this.db.afterCommit(() => {
+      if (!this.db.get('SELECT 1 FROM notifications WHERE id=? AND resolved_at IS NULL', id)) return;
+      this.ctx.emit('notifications', { id, category, priority, title, body, link });
+      this.deliver(id, pref, c, priority).catch(() => {});
+    });
+    return id;
   }
   resolve(key) { const r = this.db.run('UPDATE notifications SET resolved_at=? WHERE dedupe_key=? AND resolved_at IS NULL', nowIso(), key); if (r.changes) this.ctx.emit('notifications'); }
   async deliver(id, pref, c, priority) {

@@ -8,6 +8,10 @@
 
 **When something sells.** Your phone tells you. Open **Orders** to see what to ship and by when. If it says *Don't ship this yet*, the buyer hasn't paid.
 
+**Sold in person?** Open the item, tap **More → Record a sale**, then check the price, quantity and whether the buyer has paid.
+
+**When you need your numbers.** Tap **More → Taxes**, pick a year and tap **Save summary**. Your sales are already there. Use **Expenses** for supplies, trips and receipts. You can fill in any missing details later.
+
 **If a site says it wants to check you're a person.** Tap **Open it** on your home screen and finish the check. Everything carries on by itself.
 
 **Something wrong, confusing, or could be better?** Tap **Help** and say it in your own words. A screenshot helps.

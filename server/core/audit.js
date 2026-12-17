@@ -18,7 +18,13 @@ export class Audit {
         const b = J(r.before), a = J(r.after), cur = this.db.get(`SELECT * FROM ${r.entity} WHERE id=?`, r.entity_id);
         if (!cur) throw new AppError('That record no longer exists.');
         for (const k of Object.keys(b)) if (String(cur[k] ?? '') !== String(a[k] ?? '')) throw new AppError('This was changed again later, so undoing it would lose newer edits.', 409);
-        this.db.update(r.entity, r.entity_id, b); if (r.entity === 'items') items.add(r.entity_id);
+        if (r.entity === 'items') {
+          if (b.quantity != null && b.quantity < cur.reserved) throw new AppError('This stock is now reserved for an order.', 409);
+          b.version = cur.version + 1;
+          b.updated_at = nowIso();
+          items.add(r.entity_id);
+        }
+        this.db.update(r.entity, r.entity_id, b);
         this.db.run('UPDATE audit_log SET undone_at=? WHERE id=?', nowIso(), r.id);
       }
       this.log('undo', rows[0].entity, rows[0].entity_id, `Undid: ${rows[0].summary}${rows.length > 1 ? ` (${rows.length} records)` : ''}`);

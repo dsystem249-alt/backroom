@@ -1,3 +1,13 @@
 node_modules/
 data/
 *.log
+.env
+.env.*
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.tar
+backroom-*tax-*.zip
+backroom-*tax-*.csv
+.DS_Store

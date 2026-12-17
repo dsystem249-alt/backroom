@@ -36,6 +36,8 @@ test('practice workspace never shares records with real data', async () => {
 test('a second copy refuses to open the same data; a stale lock is cleared', async () => {
   const s = await boot(); try {
     const lock = path.join(s.app.dir, 'running.lock'); assert.equal(fs.readFileSync(lock, 'utf8'), String(process.pid));
+    // Opening a different port must never create a second marketplace worker.
+    await assert.rejects(startApp({ dir: s.app.dir, port: 0, background: false }), { code: 'RUNNING' });
     fs.writeFileSync(lock, String(process.ppid)); await assert.rejects(startApp({ dir: s.app.dir, port: s.app.listener.port, background: false }), { code: 'RUNNING' });
     fs.writeFileSync(lock, String(process.pid));
   } finally { await s.end(); }

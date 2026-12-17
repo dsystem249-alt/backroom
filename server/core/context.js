@@ -37,8 +37,13 @@ export class Context {
     this.vault = new Vault(dir); this.settings = new Settings(this); this.audit = new Audit(this); this.pricing = new Pricing(this);
     this.notify = new Notify(this); this.inventory = new Inventory(this); this.photos = new Photos(this);
     for (const [k, Service] of Object.entries(SERVICES)) this[k] = new Service(this);
+    this.orders.reconcileStock();
   }
-  emit(topic, data) { for (const f of this.listeners) try { f(topic, data); } catch { /* a closed browser tab must not break a save */ } }
+  emit(topic, data) {
+    this.db.afterCommit(() => {
+      for (const f of this.listeners) try { f(topic, data); } catch { /* tab closed */ }
+    });
+  }
   on(f) { this.listeners.add(f); return () => this.listeners.delete(f); }
   /** Start the queue and the automation clock. Tests skip this and call jobs.tick() / automations.tick() themselves. */
   start() {
@@ -53,9 +58,9 @@ export class Context {
   }
   async stop() { for (const t of this.timers) { clearInterval(t); clearTimeout(t); } this.timers = []; if (this.running) await this.jobs.stop(); this.running = false; }
   /** Used by restore: pause background work, swap the database file, upgrade it if needed, and carry on. */
-  async reopen(fn) {
+  async reopen(fn, prepare) {
     const was = this.running; this.paused = true; await this.stop();
-    try { this.db.swap(fn); this.db.migrate(); } finally { this.paused = false; if (was) this.start(); }
+    try { this.db.swap(fn); this.db.migrate(); prepare?.(); this.orders.reconcileStock(); } finally { this.paused = false; if (was) this.start(); }
     for (const t of ['items', 'listings', 'orders', 'offers', 'messages', 'notifications', 'jobs', 'connections', 'automations', 'expenses']) this.emit(t);
   }
   async close() { if (this.closed) return; await this.stop(); this.closed = true; this.listeners.clear(); this.db.close(); }

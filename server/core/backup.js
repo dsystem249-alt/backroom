@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
-import { AppError, nowIso, sha256, token } from '../lib/util.js';
+import { AppError, J, nowIso, sha256, token } from '../lib/util.js';
 import { readTar, writeTar } from '../lib/tar.js';
 
 const MIG = path.join(path.dirname(fileURLToPath(import.meta.url)), '../migrations');
@@ -50,16 +50,35 @@ export class Backup {
   async restore(name) { if (!NAME.test(name) || !fs.existsSync(path.join(this.dir, name))) throw new AppError('Backup not found.', 404); return this.restoreDb(path.join(this.dir, name, 'backroom.db')); }
   /** Saves the current data first, swaps the database, and puts the old one back if anything goes wrong. */
   async restoreDb(file) {
+    if (this.ctx.paused) throw new AppError('A restore is already in progress.', 409);
     this.verify(file); const db = this.ctx.db, live = db.file; const keep = { conn: db.all('SELECT marketplace, credentials, account, config, mode, enabled, status FROM connections WHERE credentials IS NOT NULL'), smtp: db.get("SELECT * FROM settings WHERE key='_smtp_pass'"), users: db.all('SELECT * FROM users'), sessions: db.all('SELECT * FROM sessions'), devices: db.all('SELECT * FROM devices'), network: this.ctx.settings.get('network'), email: this.ctx.settings.get('notifications').email };
     const safety = this.create({ reason: 'before-restore' }), old = live + '.old'; const wipe = f => { for (const s of ['', '-wal', '-shm']) fs.rmSync(f + s, { force: true }); }; const copy = src => () => { wipe(live); fs.copyFileSync(src, live); };
     const put = d => d.tx(() => { // Sign-ins on this PC carry over, since backups never contain them.
       for (const c of keep.conn) d.run('INSERT INTO connections (marketplace,credentials,account,config,mode,enabled,status) VALUES (?,?,?,?,?,?,?) ON CONFLICT(marketplace) DO UPDATE SET credentials=excluded.credentials, account=excluded.account', c.marketplace, c.credentials, c.account, c.config, c.mode, c.enabled, c.status); d.run("UPDATE connections SET status='expired' WHERE mode='api' AND enabled=1 AND credentials IS NULL");
-      if (keep.smtp) d.run('INSERT OR REPLACE INTO settings VALUES (?,?,?)', keep.smtp.key, keep.smtp.value, keep.smtp.updated_at); d.run("UPDATE jobs SET status='cancelled', last_error='Stopped because a backup was restored' WHERE status IN ('queued','running','blocked')");
+      if (keep.smtp) d.run('INSERT OR REPLACE INTO settings VALUES (?,?,?)', keep.smtp.key, keep.smtp.value, keep.smtp.updated_at);
+      const review = 'Check the marketplace first. This task may have finished after the backup was made.';
+      for (const job of d.all("SELECT * FROM jobs WHERE status IN ('queued','running','blocked','needs_you')")) {
+        if (job.status === 'needs_you' || (job.listing_id && ['publish','update','set_quantity','delist'].includes(job.type))) {
+          const payload = { ...J(job.payload), by_hand: nowIso(), auto_failed: review, restore_review: true };
+          d.update('jobs', job.id, { status: 'needs_you', payload, last_error: review, instructions: review });
+          this.ctx.jobs.log(job.id, review);
+          this.ctx.notify.resolve(`job:${job.id}`);
+          this.ctx.notify.send('needs_you', 'Check a restored marketplace task', {
+            body: review, key: `job:${job.id}`, link: `#/listings?view=tasks&task=${job.id}`
+          });
+        } else {
+          this.ctx.jobs.close(job.id, 'cancelled', 'Stopped because a backup was restored');
+        }
+      }
       // Who may sign in, phone access and where saved sign-ins are sent stay as they are here: a backup file can't change them.
       for (const t of ['sessions', 'devices', 'users']) d.run(`DELETE FROM ${t}`); for (const t of ['users', 'sessions', 'devices']) for (const r of keep[t]) d.insert(t, r);
       d.run("DELETE FROM settings WHERE key='_ext_pair' OR substr(key,1,6)='_auth:'"); d.run("UPDATE connections SET config=json_remove(config,'$.baseUrl') WHERE json_valid(config)"); this.ctx.settings.set('network', keep.network); if (keep.smtp) this.ctx.settings.set('notifications', { email: keep.email });
     });
-    try { await this.ctx.reopen(() => { db.file && fs.existsSync(live) && fs.copyFileSync(live, old); copy(file)(); }); put(this.ctx.db); const c = this.ctx.db.check(); if (!c.ok) throw new Error(c.problems[0]); }
+    try { await this.ctx.reopen(() => { db.file && fs.existsSync(live) && fs.copyFileSync(live, old); copy(file)(); }, () => {
+      put(this.ctx.db);
+      const c = this.ctx.db.check();
+      if (!c.ok) throw new Error(c.problems[0]);
+    }); }
     catch (e) { if (fs.existsSync(old)) await this.ctx.reopen(copy(old)); wipe(old); throw e instanceof AppError ? e : new AppError('The restore didn’t work, so your data was put back as it was. ' + e.message); }
     wipe(old); this.ctx.audit.log('restore_backup', 'backup', null, 'Restored a backup'); for (const t of ['items', 'listings', 'orders', 'offers', 'messages', 'notifications', 'jobs', 'connections', 'automations', 'expenses']) this.ctx.emit(t); const missing = this.missingFiles(); return { ok: true, safety: safety.name, missing_files: missing.length, check_listings: this.ctx.db.get("SELECT count(*) n FROM listings WHERE status IN ('active','update_pending','publishing','delisting')").n };
   }

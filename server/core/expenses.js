@@ -1,6 +1,6 @@
 import { AppError, cents, localDay, nowIso } from '../lib/util.js';
 import { range, addDays, dayStart, REALIZED_SQL } from './analytics.js';
-import { MARKETS } from './markets.js';
+import { taxRecords } from './tax.js';
 
 /**
  * `overlap` says how a category avoids being counted twice in profit:
@@ -13,7 +13,7 @@ export const EXPENSE_CATEGORIES = [
   { key: 'subscriptions', label: 'Subscriptions' }, { key: 'mileage', label: 'Mileage' }, { key: 'supplies', label: 'Business supplies' }, { key: 'other', label: 'Other' }
 ];
 const EVERY = ['week', 'month', 'quarter', 'year'];
-const day = v => { if (!/^\d{4}-\d{2}-\d{2}$/.test(v || '') || Number.isNaN(dayStart(v).getTime())) throw new AppError('Choose a valid date.'); return v; };
+const day = v => { if (!/^\d{4}-\d{2}-\d{2}$/.test(v || '') || localDay(dayStart(v)) !== v) throw new AppError('Choose a valid date.'); return v; };
 
 export class Expenses {
   constructor(ctx) { this.ctx = ctx; }
@@ -26,7 +26,7 @@ export class Expenses {
     const o = {}; if (b.date !== undefined || !cur) o.date = day(b.date || localDay()); if (b.category !== undefined || !cur) { o.category = b.category || 'other'; if (!this.categories().some(c => c.key === o.category)) throw new AppError('Choose a category.'); }
     for (const k of ['vendor', 'note']) if (b[k] !== undefined) o[k] = String(b[k] ?? '').trim().slice(0, 1000);
     const cat = o.category ?? cur?.category, miles = b.miles !== undefined ? b.miles : cur?.miles;
-    if (cat === 'mileage') { const m = Number(miles); if (!(m > 0 && m < 1e5)) throw new AppError('Enter how many miles you drove.'); if (!cur || b.miles !== undefined || cur.category !== 'mileage') { o.miles = m; o.amount = Math.round(m * this.ctx.settings.get('mileageRate')); } }
+    if (cat === 'mileage') { const m = Number(miles); if (!(m > 0 && m < 1e5)) throw new AppError('Enter how many miles you drove.'); if (!cur || m !== cur.miles || cur.category !== 'mileage') { o.miles = m; o.amount = Math.round(m * this.ctx.settings.get('mileageRate')); } }
     else { if (b.amount !== undefined || !cur) o.amount = cents(b.amount, 'Amount', { nullable: false }); if (cur?.miles != null) o.miles = null; } return o;
   }
   shape(r) { return { ...r, label: this.label(r.category) }; }
@@ -37,7 +37,14 @@ export class Expenses {
     if (ch.length) { const f = s => Object.fromEntries(ch.map(k => [k, s[k]])); this.db.update('expenses', id, f(o)); this.ctx.audit.log('edit', 'expenses', id, 'Edited expense', { before: f(cur), after: f(o), undoable: true }); this.ctx.emit('expenses'); } return this.get(id);
   }
   remove(id) { const cur = this.get(id); if (cur.deleted_at) return { batch: null }; const at = nowIso(), batch = this.ctx.audit.batch(); this.db.update('expenses', id, { deleted_at: at }); this.ctx.audit.log('delete', 'expenses', id, `Deleted expense ${cur.label}`, { before: { deleted_at: null }, after: { deleted_at: at }, undoable: true, batch }); this.ctx.emit('expenses'); return { batch }; }
-  receipt(id, buf, name = '') { this.get(id); this.db.update('expenses', id, { receipt_file: buf ? this.ctx.photos.store(buf, { pdf: true }) : null, receipt_name: buf ? String(name).slice(0, 200) : null }); this.ctx.emit('expenses'); return this.get(id); }
+  receipt(id, buf, name = '', missingOnly = false) {
+    const expense = this.get(id);
+    if (expense.deleted_at) throw new AppError('This expense was deleted.', 409);
+    if (missingOnly && expense.receipt_file) {
+      try { this.ctx.photos.file(expense.receipt_file); throw new AppError('A receipt is already attached. Refresh the report.', 409); }
+      catch (error) { if (error.status !== 404) throw error; }
+    }
+    this.db.update('expenses', id, { receipt_file: buf ? this.ctx.photos.store(buf, { pdf: true }) : null, receipt_name: buf ? String(name).slice(0, 200) : null }); this.ctx.emit('expenses'); return this.get(id); }
   query({ search, category, from, to, missing, limit = 100, offset = 0 } = {}) {
     const w = ['deleted_at IS NULL'], p = []; if (category) { w.push('category=?'); p.push(category); } if (from) { w.push('date>=?'); p.push(from); } if (to) { w.push('date<=?'); p.push(to); } if (missing === 'receipt') w.push("receipt_file IS NULL AND category!='mileage'");
     for (const t of String(search || '').toLowerCase().split(/\s+/).filter(Boolean)) { w.push("lower(vendor||' '||note||' '||category) LIKE ?"); p.push(`%${t}%`); }
@@ -69,12 +76,7 @@ export class Expenses {
     const r = range({ from: q.from || localDay().slice(0, 4) + '-01-01', to: q.to }); const cats = this.byCategory(r.from, r.to); const months = this.db.all("SELECT substr(date,1,7) month, sum(amount) amount, count(*) count FROM expenses WHERE deleted_at IS NULL AND date>=? AND date<=? GROUP BY 1 ORDER BY 1", r.from, r.to);
     return { from: r.from, to: r.to, total: cats.reduce((a, c) => a + c.amount, 0), categories: cats, months, years: this.db.all("SELECT substr(date,1,4) year, sum(amount) amount FROM expenses WHERE deleted_at IS NULL GROUP BY 1 ORDER BY 1 DESC"), missing_receipts: this.db.get("SELECT count(*) n FROM expenses WHERE deleted_at IS NULL AND receipt_file IS NULL AND category!='mileage' AND date>=? AND date<=?", r.from, r.to).n };
   }
-  taxSummary(year = new Date().getFullYear()) {
-    year = +year; if (!(year > 1999 && year < 2200)) throw new AppError('Choose a year.'); const r = range({ from: `${year}-01-01`, to: `${year}-12-31` }); const A = this.ctx.analytics, lines = A.lines(r.a, r.b), t = A.sum(lines);
-    const paid = lines.filter(x => ['confirmed', 'partially_refunded', 'refunded'].includes(x.o.payment_status) && x.o.order_status !== 'canceled'); const s = (a, f) => a.reduce((n, x) => n + f(x), 0); const gross = s(paid, x => x.p.subtotal + x.p.shipping_charged);
-    const refunds = s(paid, x => x.real ? x.p.refunded : x.p.subtotal + x.p.shipping_charged); const e = this.forProfit(r.from, r.to, t); const by = {}; for (const x of paid) { const m = by[x.o.marketplace] ||= { marketplace: x.o.marketplace, name: MARKETS[x.o.marketplace]?.name || x.o.marketplace, gross_receipts: 0, refunds: 0, fees: 0, orders: new Set() }; m.gross_receipts += x.p.subtotal + x.p.shipping_charged; m.refunds += x.real ? x.p.refunded : x.p.subtotal + x.p.shipping_charged; m.fees += x.real ? x.p.marketplace_fee + x.p.processing_fee : 0; m.orders.add(x.o.id); }
-    const inv = A.onHand(); return { year, gross_receipts: gross, refunds, net_receipts: gross - refunds, cogs: t.cogs, gross_profit: gross - refunds - t.cogs, marketplace_fees: t.marketplace_fees + t.processing_fees, shipping_cost: t.shipping_cost, other_order_costs: t.other_cost + t.return_losses, expenses: this.byCategory(r.from, r.to), expenses_counted: e.counted, expenses_not_counted: e.overlap, estimated_profit: t.sales_profit - e.counted, miles: this.db.get("SELECT coalesce(sum(miles),0) m FROM expenses WHERE deleted_at IS NULL AND date>=? AND date<=?", r.from, r.to).m, sales_tax_collected: s(lines.filter(x => x.first && x.real), x => x.o.tax), inventory_bought: this.db.get("SELECT coalesce(sum((quantity+sold_count)*purchase_cost),0) c FROM items WHERE substr(coalesce(purchase_date,created_at),1,4)=?", String(year)).c, inventory_on_hand_now: inv.cost, marketplaces: Object.values(by).map(m => ({ ...m, orders: m.orders.size })), missing_cost: lines.filter(x => x.real && !x.l.unit_cost).length, estimated_fee_orders: new Set(lines.filter(x => x.real && x.o.fees_estimated).map(x => x.o.id)).size, note: 'A bookkeeping summary to hand to a tax preparer, not a tax return. Sales tax that marketplaces collect and pay is shown separately and isn’t income.' };
-  }
+  taxSummary(year) { return taxRecords(this.ctx, year).summary; }
   /** Compares what each paid sale should have paid out with what actually arrived. */
   reconcile(q = {}) {
     const r = range({ from: q.from || addDays(localDay(), -90), to: q.to }); const rows = this.db.all(`SELECT o.*, (SELECT group_concat(title, ', ') FROM order_items WHERE order_id=o.id) title FROM orders o WHERE ${REALIZED_SQL} AND o.sold_at>=? AND o.sold_at<? ${q.marketplace ? 'AND o.marketplace=?' : ''} ORDER BY o.sold_at DESC`, r.a, r.b, ...(q.marketplace ? [q.marketplace] : [])).map(o => {

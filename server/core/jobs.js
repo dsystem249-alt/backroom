@@ -22,7 +22,7 @@ export class Jobs {
   add(type, { marketplace = null, listing_id = null, item_id = null, order_id = null, payload = {}, dedupe = null, priority = 5, run_at, max_attempts = 5 } = {}) {
     if (dedupe) { const ex = this.db.get(`SELECT * FROM jobs WHERE dedupe_key=? AND status IN ${OPEN}`, dedupe); if (ex) {
       // A change requested while the same job is mid-flight must not be lost: run it once more afterwards.
-      if (ex.status === 'running' && ['update', 'set_quantity'].includes(type)) this.db.update('jobs', ex.id, { payload: { ...J(ex.payload), again: true } }); else if (ex.status === 'needs_you' && ['update', 'set_quantity'].includes(type)) { this.db.update('jobs', ex.id, { status: 'queued', run_at: nowIso(), payload: { ...J(ex.payload), ...payload } }); this.wake(); } return { ...this.row(ex.id), existed: true }; } }
+      if (ex.status === 'running' && ['update', 'set_quantity'].includes(type)) this.db.update('jobs', ex.id, { payload: { ...J(ex.payload), again: true } }); else if (ex.status === 'needs_you' && !J(ex.payload).restore_review && ['update', 'set_quantity'].includes(type)) { this.db.update('jobs', ex.id, { status: 'queued', run_at: nowIso(), payload: { ...J(ex.payload), ...payload } }); this.wake(); } return { ...this.row(ex.id), existed: true }; } }
     const id = this.db.insert('jobs', { type, marketplace, listing_id, item_id, order_id: order_id || null, payload, dedupe_key: dedupe, priority, run_at: run_at || nowIso(), max_attempts, created_at: nowIso() }); this.ctx.emit('jobs'); this.wake(); return this.row(id);
   }
   wake() { if (this.timer && !this.poked) { this.poked = true; setTimeout(() => { this.poked = false; if (!this.ctx.closed && this.timer) this.tick().catch(() => {}); }, 50).unref?.(); } }
@@ -161,8 +161,34 @@ export class Jobs {
     if (v.state === 'active') { LS.set(l.id, { verified_at: nowIso(), verified_by: 'marketplace', ...(v.price != null ? { live_price: v.price } : {}), ...(v.quantity != null ? { live_quantity: v.quantity } : {}) }); LS.syncItem(l.item_id); } else if (v.state !== 'unknown') this.seen(l, v); return { message: `State: ${v.state}`, result: v };
   }
   async do_sync_orders(j) {
-    const a = this.ad(j), mp = j.marketplace; if (!a.fetchOrders) return { cancel: 'Not available for this marketplace' }; const key = `orders_since:${mp}`, last = this.ctx.settings.raw(key), start = nowIso(), rows = await a.fetchOrders(last ? addMs(-2 * DAY, last) : addMs(-30 * DAY)); let added = 0;
-    for (const o of rows) { const done = ['shipped', 'in_transit', 'delivered'].includes(o.fulfillment_status) || ['completed', 'canceled'].includes(o.order_status); if (this.ctx.orders.ingest(mp, o, { history: !last && done }).created) added++; } this.ctx.settings.setRaw(key, start); return { message: `${rows.length} orders checked, ${added} new`, result: { checked: rows.length, added } };
+    const a = this.ad(j), mp = j.marketplace;
+    if (!a.fetchOrders) return { cancel: 'Not available for this marketplace' };
+    const key = `orders_since:${mp}`, last = this.ctx.settings.raw(key), start = nowIso();
+    const since = last ? addMs(-2 * DAY, last) : addMs(-30 * DAY);
+    const rows = await a.fetchOrders(since);
+    let added = 0, failed = 0;
+    for (const order of rows) {
+      try {
+        const done = ['shipped', 'in_transit', 'delivered'].includes(order.fulfillment_status)
+          || ['completed', 'canceled'].includes(order.order_status);
+        if (this.ctx.orders.ingest(mp, order, { history: !last && done }).created) added++;
+      } catch (error) {
+        failed++;
+        if (j.id) this.log(j.id, `Order ${order?.external_id || 'without a number'}: ${error.message}`);
+      }
+    }
+    // Keep the previous checkpoint until every row succeeds. Replays are keyed by order number.
+    const alert = `order-import:${mp}`;
+    if (failed) {
+      const message = `${failed} of ${rows.length} orders from ${name(mp)} need another check.`;
+      this.ctx.notify.send('sync_failed', message, {
+        key: alert, link: '#/orders', body: 'Other orders were saved. Check the marketplace for any missing sales while Backroom retries.'
+      });
+      throw new MarketError(message, 'retry');
+    }
+    this.ctx.notify.resolve(alert);
+    this.ctx.settings.setRaw(key, start);
+    return { message: `${rows.length} orders checked, ${added} new`, result: { checked: rows.length, added } };
   }
   async do_sync_listings(j) {
     const a = this.ad(j), mp = j.marketplace; if (!a.fetchListings) return { cancel: 'Not available for this marketplace' }; const start = nowIso(), rows = await a.fetchListings(), by = new Map(rows.map(r => [String(r.external_id), r])), LS = this.ctx.listings, known = new Set(); let gone = 0;

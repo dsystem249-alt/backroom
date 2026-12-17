@@ -52,11 +52,12 @@ npm install && npm run build      rebuild the interface
 npm run dev:web        interface with live reload (keep npm start running)
 node tests/e2e/smoke.mjs                one full sale through the real screens
 node tests/e2e/mom.mjs                  a seller's day on a phone
+node tests/e2e/taxes.mjs /tmp/tax      seller corrections and admin download
 node tests/e2e/a11y.mjs /tmp/shots     accessibility scan of every page
 node tests/e2e/shots.mjs /tmp/shots    screenshot every page
 ```
 
-Browser tests need Chrome; they use `playwright-core`.
+Browser tests use `playwright-core`. Set `CHROME` to the path of a local Chromium or Chrome executable for the tax workflow. The output directory is optional and contains synthetic records only.
 
 ## Who sees what
 
@@ -64,7 +65,7 @@ Browser tests need Chrome; they use `playwright-core`.
 
 ## Help request emails
 
-One email per request, to the address in `settings.support.to`.
+Requests are saved locally. Delivery requires SMTP and a recipient in `settings.support.to`. The initial recipient is blank.
 
 - Subject: `[Backroom BR-0001] Problem: first line of the message`. The type is `Problem`, `Idea` or `Question`.
 - Body: plain text, then `----- Technical details (JSON) -----` followed by one JSON object with `ticket`, `type`, `created_at`, `page`, `version`, `marketplaces` and `recent_problems`.

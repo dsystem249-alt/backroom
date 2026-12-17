@@ -35,7 +35,7 @@ What it does: installs Docker (runs each part in its own box) and Tailscale (a p
 1. Open the address it printed and create **your** login. You're the admin.
 2. **Settings, Login and household, Add person**: make the seller's login and leave it on "Sells things".
 3. **Settings, Notifications, By email**: add a mail server and app password. Help requests and email alerts use it. For Gmail: `smtp.gmail.com`, port 465, and an app password from your Google account.
-4. **Settings, Home server and help**: open the server's browser and sign in to each marketplace. Let the seller type their own passwords. Then follow the steps there for the offline alert.
+4. **Settings, Home server and help**: set **Email them to** for help requests. Open the server's browser and sign in to each marketplace. Let the seller type their own passwords. Then follow the steps there for the offline alert.
 5. **Settings, Marketplaces**: turn on the ones they use.
 6. **Settings, Browser and hands-free**: switch on one marketplace, list one cheap item, and watch it in the server's browser. Add the next marketplace when that works. Talk this over with the seller first: marketplaces can limit accounts that use automated tools.
 

@@ -19,7 +19,7 @@ export class HandsFree {
   }
   /** Can the extension do this task by itself right now? Removing sold items keeps going while automation is paused. */
   will(j) {
-    const p = J(j.payload); return TYPES.includes(j.type) && !p.auto_failed && !p.auto_started && !p.by_hand && this.on(j.marketplace) && !this.holds[j.marketplace] && (j.type === 'delist' || !this.ctx.settings.get('automation').paused);
+    const p = J(j.payload); return TYPES.includes(j.type) && !p.restore_review && !p.auto_failed && !p.auto_started && !p.by_hand && this.on(j.marketplace) && !this.holds[j.marketplace] && (j.type === 'delist' || !this.ctx.settings.get('automation').paused);
   }
   plan() {
     const c = this.cfg, markets = MARKET_IDS.filter(m => this.on(m)), holds = this.holds, last = this.ctx.settings.raw('handsfree_sales', {});
@@ -33,7 +33,33 @@ export class HandsFree {
   resume(mp) { const h = this.holds; if (mp) delete h[mp]; this.ctx.settings.setRaw('handsfree_hold', mp ? h : {}); for (const m of mp ? [mp] : MARKET_IDS) this.ctx.notify.resolve(`handsfree:${m}`); this.ctx.emit('connections'); return this.status(); }
   checkSales() { const l = this.ctx.settings.raw('handsfree_sales', {}); for (const m in l) l[m].at = null; this.ctx.settings.setRaw('handsfree_sales', l); return this.status(); }
   /** Give a task another hands-free try after the seller fixed whatever stopped it. */
-  again(id) { const j = this.db.get("SELECT * FROM jobs WHERE id=? AND status='needs_you'", id); if (!j) throw new AppError('That task is already finished.', 409); const p = J(j.payload); delete p.auto_failed; delete p.auto_started; delete p.by_hand; this.db.update('jobs', id, { payload: p, last_error: null }); this.ctx.emit('jobs'); return { ok: true }; }
+  again(id) {
+    const j = this.db.get("SELECT * FROM jobs WHERE id=? AND status='needs_you'", id);
+    if (!j) throw new AppError('That task is already finished.', 409);
+    const payload = J(j.payload), restored = payload.restore_review;
+    delete payload.auto_failed;
+    delete payload.auto_started;
+    delete payload.by_hand;
+    delete payload.restore_review;
+    const patch = { payload, last_error: null };
+    if (restored) {
+      const connection = this.db.get('SELECT mode,enabled FROM connections WHERE marketplace=?', j.marketplace);
+      if (connection?.mode === 'api' && connection.enabled && j.listing_id &&
+          ['publish', 'update', 'delist', 'set_quantity'].includes(j.type)) {
+        // An API task has no browser worker. Re-enter the normal queue only
+        // after explicit review, retaining any future schedule and verifying first.
+        payload.interrupted = true;
+        patch.status = 'queued';
+        patch.run_at = j.run_at > nowIso() ? j.run_at : nowIso();
+      } else if (!this.on(j.marketplace) || !TYPES.includes(j.type)) {
+        throw new AppError('Automatic retries are off for this task. Check the marketplace and finish it by hand.', 409);
+      }
+    }
+    this.db.update('jobs', id, patch);
+    if (patch.status === 'queued') this.ctx.jobs.wake();
+    this.ctx.emit('jobs');
+    return { ok: true };
+  }
 
   /** A person is doing this one themselves, so the browser must keep its hands off. */
   byHand(id, on = true) {
@@ -44,8 +70,25 @@ export class HandsFree {
   }
   /** The extension reports where it is. `submitting` is saved before a final click, so a crash can never post the same thing twice. */
   attempt(id, { phase, reason, kind } = {}) {
-    const j = this.db.get('SELECT * FROM jobs WHERE id=?', id); if (!j) throw new AppError('That task doesn’t exist.', 404); if (j.status !== 'needs_you') return { ok: true }; const p = J(j.payload); if (p.by_hand && phase === 'submitting') throw new AppError('Someone is doing this one by hand, so leave it.', 409, { code: 'by_hand' }); const name = MARKETS[j.marketplace].name;
-    if (phase === 'submitting') { this.db.update('jobs', id, { payload: { ...p, auto_started: nowIso() } }); this.ctx.jobs.log(id, 'The extension pressed the final button'); return { ok: true }; }
+    const j = this.db.get('SELECT * FROM jobs WHERE id=?', id);
+    if (!j) throw new AppError('That task doesn’t exist.', 404);
+    const p = J(j.payload), name = MARKETS[j.marketplace].name;
+    if (phase === 'submitting') {
+      // No await between the eligibility check and the claim: only one paired
+      // browser can receive permission to click Publish for this attempt.
+      if (p.by_hand) throw new AppError('Someone is doing this one by hand, so leave it.', 409, { code: 'not_waiting' });
+      if (j.status !== 'needs_you' || j.type !== 'publish' || !this.will(j)) {
+        throw new AppError('This task is already underway, stopped or complete.', 409, { code: 'not_waiting' });
+      }
+      const item = this.ctx.inventory.row(j.item_id);
+      if (this.ctx.listings.available(item) < 1 || this.ctx.listings.row(j.listing_id).status !== 'publishing') {
+        throw new AppError('This item is no longer available to post.', 409, { code: 'not_waiting' });
+      }
+      this.db.update('jobs', id, { payload: { ...p, auto_started: nowIso() } });
+      this.ctx.jobs.log(id, 'The browser is submitting this listing');
+      return { ok: true };
+    }
+    if (j.status !== 'needs_you' || p.restore_review) return { ok: true };
     if (['captcha', 'login'].includes(kind)) { this.hold(j.marketplace, kind); if (p.auto_started) return this.fail(j, p, 'It was interrupted after the final button. Check whether it went through before doing it again.', name); return { ok: true, held: true }; }
     return this.fail(j, p, String(reason || 'It didn’t finish.').slice(0, 300), name);
   }
@@ -70,9 +113,18 @@ export class HandsFree {
     if (!this.on(mp)) throw new AppError('Hands-free mode is off for this marketplace.', 409); if (!Array.isArray(rows)) throw new AppError('Nothing was sent.'); const name = MARKETS[mp].name, out = { booked: 0, updated: 0, review: 0, read: 0 };
     const state = this.ctx.settings.raw('handsfree_sales', {}), me = state[mp] || { seen: [] }, first = !me.baseline, seen = new Set(me.seen), unsure = [];
     for (const r0 of rows.slice(0, 500)) {
-      const r = this.ctx.ext.cleanRow(mp, 'sales', r0); if (!r) continue; out.read++; const text = r.status_text, known = this.db.get('SELECT id FROM orders WHERE marketplace=? AND external_id=?', mp, r.external_id), gone = /cancel|refund|return/i.test(text), paid = mp !== 'facebook' && !/pending/i.test(text);
+      const r = this.ctx.ext.cleanRow(mp, 'sales', r0); if (!r) continue; out.read++; const text = r.status_text, known = this.db.get('SELECT id, refunded, order_status FROM orders WHERE marketplace=? AND external_id=?', mp, r.external_id), gone = /cancel|refund|return/i.test(text), paid = mp !== 'facebook' && !/pending/i.test(text);
       const n = { external_id: r.external_id, url: r.url, buyer: r.buyer, sold_at: r.sold_at, fulfillment_status: FULFILL.find(([x]) => x.test(text))?.[1], ...(paid ? { payment_status: 'confirmed' } : { payment_status: 'awaiting' }) };
-      if (known) { if (/cancel/i.test(text)) n.order_status = 'canceled'; this.ctx.orders.ingest(mp, n); out.updated++; seen.add(r.external_id); continue; }
+      if (known) { if (/cancel/i.test(text)) n.order_status = 'canceled';
+        else if (gone) {
+          if (known.refunded || ['canceled', 'returned'].includes(known.order_status)) continue;
+          this.ctx.notify.send('needs_you', `Check the refund or return on ${name}`, {
+            body: 'Open the order to confirm the amount and whether the item came back.',
+            link: `#/orders/${known.id}`, key: `return-review:${known.id}`
+          });
+          seen.add(r.external_id);
+          continue;
+        } this.ctx.orders.ingest(mp, n); out.updated++; seen.add(r.external_id); continue; }
       if (seen.has(r.external_id)) continue; const l = gone ? null : this.match(mp, r, r0?.listing_external_id);
       if (l) { const price = r.price ?? l.live_price ?? l.price ?? 0; this.ctx.orders.ingest(mp, { ...n, subtotal: price, notes: r.price == null ? 'The sold page didn’t show a price, so this is the listed price.' : '', lines: [{ external_listing_id: l.external_id, title: r.title || l.it, quantity: 1, unit_price: price }] }); out.booked++; }
       else if (!first && !gone) unsure.push(r); seen.add(r.external_id);

@@ -62,7 +62,7 @@ export class Inventory {
       const c = this.row(id); if (!!c.archived_at === on) continue;
       if (on && c.reserved) { out.skipped.push({ id, title: c.title, reason: 'Sold and waiting to ship' }); continue; }
       if (on && this.db.get(`SELECT 1 x FROM listings WHERE item_id=? AND status IN (${LIVE.map(s => `'${s}'`)})`, id)) { out.skipped.push({ id, title: c.title, reason: 'Still listed. Remove its listings first' }); continue; }
-      const at = on ? nowIso() : null; this.db.update('items', id, { archived_at: at, updated_at: nowIso() });
+      const at = on ? nowIso() : null; this.db.update('items', id, { archived_at: at, updated_at: nowIso(), version: c.version + 1 });
       this.ctx.audit.log(on ? 'archive' : 'restore', 'items', id, `${on ? 'Archived' : 'Restored'} ${c.title || c.internal_id}`, { before: { archived_at: c.archived_at }, after: { archived_at: at }, undoable: true, batch }); out.done++;
     } }); this.ctx.emit('items'); return { ...out, batch };
   }
@@ -121,7 +121,7 @@ export class Inventory {
       for (const t of ['listings', 'photos', 'order_items', 'offers', 'conversations', 'jobs']) this.db.run(`UPDATE ${t} SET item_id=? WHERE item_id=?`, a, b);
       const fill = {}; for (const k of [...TEXT, ...Object.keys(MONEY), ...NUM, 'purchase_date']) if (!['sku', 'location'].includes(k) && (A[k] == null || A[k] === '' || A[k] === 0) && B[k]) fill[k] = B[k];
       this.db.update('items', a, { ...fill, quantity: A.quantity + (addQuantity ? B.quantity : 0), sold_count: A.sold_count + B.sold_count, updated_at: nowIso(), version: A.version + 1 });
-      this.db.update('items', b, { quantity: 0, sold_count: 0, archived_at: nowIso(), notes: `${B.notes}\nMerged into ${A.internal_id}`.trim() });
+      this.db.update('items', b, { quantity: 0, sold_count: 0, version: B.version + 1, archived_at: nowIso(), notes: `${B.notes}\nMerged into ${A.internal_id}`.trim() });
       this.ctx.audit.log('merge', 'items', a, `Merged ${B.internal_id} into ${A.internal_id}`); this.ctx.listings.syncItem(a); this.ctx.emit('items'); return this.get(a);
     });
   }

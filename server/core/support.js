@@ -48,7 +48,7 @@ export class Support {
     try {
       for (const r of this.db.all("SELECT * FROM tickets WHERE delivery='queued' AND next_try_at<=? ORDER BY id LIMIT 5", nowIso())) {
         const t = this.shape(r), n = t.attempts + 1; const wait = err => { const stop = n >= MAX_TRIES; this.db.update('tickets', t.id, { attempts: n, last_error: err, delivery: stop ? 'failed' : 'queued', next_try_at: addMs(Math.min(12 * 60, 2 ** Math.min(n, 10)) * MIN) }); if (n === 2 || stop) this.ctx.notify.send('support', `Help request ${t.ref} hasn’t been emailed`, { body: `${err} It’s saved, and Backroom ${stop ? 'has stopped trying' : 'keeps trying'}.`, link: '#/help', key: `ticket:${t.id}` }); };
-        if (!this.ready()) { wait('Email isn’t set up yet. Add it in Settings, Notifications.'); continue; }
+        if (!this.ready()) { wait('Email isn’t set up yet. Check the help recipient and email settings.'); continue; }
         try { const e = this.ctx.settings.get('notifications').email; await this.mailer({ host: e.host, port: e.port, user: e.user, pass: this.ctx.vault.open(this.ctx.settings.raw('smtp_pass')).p, to: this.to, ...this.compose(t) }); if (this.ctx.closed) return; this.db.update('tickets', t.id, { delivery: 'sent', sent_at: nowIso(), attempts: n, last_error: null }); this.ctx.notify.resolve(`ticket:${t.id}`); }
         catch (e) { if (this.ctx.closed) return; wait(scrub(e.cause?.code || e.message)); }
         this.ctx.emit('tickets');
