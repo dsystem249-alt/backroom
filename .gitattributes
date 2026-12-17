@@ -1,0 +1,7 @@
+* text=auto
+*.bat text eol=crlf
+*.vbs text eol=crlf
+*.sh text eol=lf
+deploy/** text eol=lf
+*.command text eol=lf
+web/dist/** -diff

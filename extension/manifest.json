@@ -1,0 +1,25 @@
+{
+  "manifest_version": 3,
+  "name": "Backroom helper",
+  "version": "3.0.0",
+  "description": "Lists, removes and checks sales on your marketplaces for Backroom. You choose what it may do by itself.",
+  "minimum_chrome_version": "116",
+  "icons": { "16": "icons/16.png", "32": "icons/32.png", "48": "icons/48.png", "128": "icons/128.png" },
+  "action": { "default_popup": "popup.html", "default_title": "Backroom helper", "default_icon": { "16": "icons/16.png", "32": "icons/32.png" } },
+  "background": { "service_worker": "background.js" },
+  "permissions": ["storage", "alarms"],
+  "host_permissions": [
+    "http://127.0.0.1/*", "http://localhost/*",
+    "https://*.ebay.com/*", "https://*.poshmark.com/*", "https://*.mercari.com/*", "https://*.facebook.com/marketplace/*",
+    "https://*.etsy.com/*", "https://*.depop.com/*", "https://*.vinted.com/*"
+  ],
+  "optional_host_permissions": ["http://*/*", "https://*/*"],
+  "content_scripts": [{
+    "matches": [
+      "https://*.ebay.com/*", "https://*.poshmark.com/*", "https://*.mercari.com/*", "https://*.facebook.com/marketplace/*",
+      "https://*.etsy.com/*", "https://*.depop.com/*", "https://*.vinted.com/*"
+    ],
+    "js": ["lib/read.js", "lib/match.js", "lib/auto.js", "panel.js"],
+    "run_at": "document_idle"
+  }]
+}

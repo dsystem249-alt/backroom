@@ -1,0 +1,7 @@
+<!doctype html><title>Practice sell page (labels)</title><nav><input type="search" placeholder="Search title or brand"></nav><h1>List an item</h1>
+<form id="f"><label for="a1">Photos</label><input type="file" id="a1" accept="image/*" multiple><p id="thumbs">0</p>
+<label for="a2">Title *</label><input id="a2" maxlength="80"><label for="a3">Describe your item</label><textarea id="a3"></textarea>
+<label for="a4">Original price</label><input id="a4" inputmode="decimal"><label for="a5">Listing price (USD)</label><input id="a5" inputmode="decimal" value="0">
+<label for="a6">Condition</label><select id="a6"><option value="">Select</option><option value="1">New with tags</option><option value="2">Pre-owned - Good</option></select>
+<label for="a7">Brand</label><input id="a7" value="Kept by seller"><div><span>Size</span><button type="button" aria-haspopup="listbox">Choose a size</button></div>
+<button id="publish">Publish</button></form><script>window.submits=0;f.onsubmit=e=>{e.preventDefault();submits++;location.href=f.dataset.next||'/listing/Blue-Wool-Coat-0123456789abcdef01234567'};a1.onchange=()=>thumbs.textContent=a1.files.length</script>

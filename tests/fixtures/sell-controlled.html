@@ -1,0 +1,6 @@
+<!doctype html><title>Practice sell page (controlled inputs)</title><h1>Sell</h1>
+<div><p>Photos</p><input type="file" accept="image/png,image/jpeg"></div><div><h3>Title</h3><input id="t" placeholder="What are you selling?"></div><div><h3>Description</h3><div id="d" contenteditable="true" style="min-height:60px;border:1px solid"></div></div>
+<div><input id="p" name="itemPrice" placeholder="$0" aria-label="Price"></div><fieldset><legend>Condition</legend><label><input type="radio" name="itemCondition" value="1"> New</label><label><input type="radio" name="itemCondition" value="3"> Good</label></fieldset>
+<input name="promoCode" placeholder="Coupon title"><button id="list">List</button>
+<script>/* behaves like React: the value is tracked through the element's own setter, so plain el.value= would be ignored */
+const state={t:'',p:''};for(const id of['t','p']){const el=document.getElementById(id),d=Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value');let tracked='';Object.defineProperty(el,'value',{configurable:true,get(){return d.get.call(this)},set(v){tracked=v;d.set.call(this,v)}});el.addEventListener('input',()=>{const v=d.get.call(el);if(v===tracked)return;tracked=v;state[id]=v})}window.state=state;window.clicks=0;list.onclick=()=>clicks++</script>

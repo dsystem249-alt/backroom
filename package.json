@@ -1,0 +1,24 @@
+{
+  "name": "backroom",
+  "version": "3.0.0",
+  "description": "Local-first command center for independent resellers",
+  "type": "module",
+  "private": true,
+  "engines": { "node": ">=22.13" },
+  "scripts": {
+    "start": "node server/index.js",
+    "dev:web": "vite web",
+    "build": "vite build web",
+    "test": "node --test --test-force-exit --test-reporter=spec tests/*.test.js",
+    "test:e2e": "node tests/e2e/smoke.mjs"
+  },
+  "devDependencies": {
+    "@vitejs/plugin-react": "^5.0.0",
+    "lucide-react": "^0.500.0",
+    "playwright-core": "^1.50.0",
+    "axe-core": "^4.10.0",
+    "react": "^19.0.0",
+    "react-dom": "^19.0.0",
+    "vite": "^7.0.0"
+  }
+}
