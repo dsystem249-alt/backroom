@@ -46,7 +46,7 @@ export function makeRouter(app) {
   g('/settings', ({ ctx, user }) => view(ctx, user));
   r.add('PUT', '/settings', async ({ ctx, body, user }) => {
     if (body.appearance && app.auth.users().length > 1) { const cur = view(ctx, user).appearance; app.auth.saveMe(user.id, { prefs: { appearance: { ...cur, ...body.appearance } } }); delete body.appearance; } // each person has their own look
-    if (user.role === 'seller' && Object.keys(body).some(k => k !== 'onboarding')) throw new AppError('Only an admin can change that.', 403, { code: 'admin' });
+    if (user.role === 'seller' && Object.keys(body).length) throw new AppError('Only an admin can change that.', 403, { code: 'admin' });
     for (const k of Object.keys(body)) if (!Object.hasOwn(DEFAULTS, k)) throw new AppError(`There’s no setting called ${k}.`);
     if (body.network && !ctx.practice) await app.listener.setLan(!!body.network.lan); // fails before saving if there is no network
     ctx.db.tx(() => { for (const [k, v] of Object.entries(body)) { const b = ctx.settings.get(k), a = ctx.settings.set(k, v); if (!['dashboard', 'onboarding', 'appearance'].includes(k) && JSON.stringify(a) !== JSON.stringify(b)) ctx.audit.log('settings', 'settings', null, `Changed ${k} settings`, { before: b, after: a }); } });

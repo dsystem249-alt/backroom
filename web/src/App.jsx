@@ -1,3 +1,4 @@
+import './setup.css';
 import { Component, lazy, Suspense, useCallback, useContext, useEffect, useMemo, useState } from 'react';
 import { Calculator, Archive, Bell, Camera, ChartColumn, FileDown, HandCoins, House, MessageCircle, Package, Plus, Receipt, Settings as Gear, Tags, Wand, Ellipsis, History, LifeBuoy } from 'lucide-react';
 import { api, isPractice, onEvent, setPracticeFlag, startEvents, stopEvents } from './api.js';
@@ -39,12 +40,13 @@ export default function App() {
   if (!status) return <div className="gate"><div className="gate-card"><Skeleton rows={2} /></div></div>;
   if (!user) return <><Gate status={status} onDone={loadStatus} /><Overlays /></>;
   if (!settings) return <div className="page" style={{ paddingTop: 40 }}>{err ? <ErrorState error={err} retry={load} /> : <Skeleton />}</div>;
-  const seller = user.role === 'seller'; const name = route.parts[0] || 'home', hasId = route.parts[1]; const view = name === 'inventory' && hasId ? 'item' : name === 'orders' && hasId ? 'order' : name === 'home' && seller ? 'simple' : L[name] ? name : 'home', V = L[view];
+  const seller = user.role === 'seller'; const name = route.parts[0] || 'home', hasId = route.parts[1]; const view = name === 'inventory' && hasId ? 'item' : name === 'orders' && hasId ? 'order' : (name === 'home' || name === 'onboarding') && seller ? 'simple' : L[name] ? name : 'home', V = L[view];
   const onboard = !seller && (view === 'onboarding' || (!practice && !settings.onboarding?.done && !hasId && view === 'home')); const f = settings.features || {};
   const nav = NAV.filter(([k]) => f[k] !== false && (!seller || SELLER.includes(k))); const active = name === 'item' ? 'inventory' : name;
   const link = ([k, label, C], cls = 'nav') => <a key={k} className={cls} href={`#/${k}`} title={label} aria-current={active === k ? 'page' : undefined} onClick={() => setMore(false)}><C size={cls === 'tab' ? 23 : 19} aria-hidden="true" /><span className="lbl">{label}</span>{counts[k] > 0 && <span className={`badge ${(k === 'orders' && counts.overdue) || (k === 'notifications' && counts.critical) ? 'hot' : ''}`}>{counts[k] > 99 ? '99+' : counts[k]}<span className="sr"> waiting</span></span>}</a>;
-  const strips = <>{!online && <div className="strip off" role="alert">Backroom can’t be reached. What you type is kept on this device until it’s back.</div>}{practice && <div className="strip"><span>Practice mode<span className="hide-n">. Everything here is pretend and nothing reaches a real marketplace.</span><span className="show-n">: nothing here is real</span></span><button onClick={() => ctx.setPractice(false)}>Leave<span className="hide-n"> practice</span></button></div>}</>;
-  if (onboard) return <AppContext.Provider value={ctx}>{strips}<Suspense fallback={<div className="gate" />}><L.onboarding /></Suspense><Overlays /></AppContext.Provider>;
+  const strips = <>{!seller && !onboard && name === 'home' && settings.onboarding?.paused &&
+    <div className="setup-resume">Your account setup is saved.<button onClick={() => go('/onboarding')}>Resume setup</button></div>}{!online && <div className="strip off" role="alert">Backroom can’t be reached. What you type is kept on this device until it’s back.</div>}{practice && <div className="strip"><span>Practice mode<span className="hide-n">. Everything here is pretend and nothing reaches a real marketplace.</span><span className="show-n">: nothing here is real</span></span><button onClick={() => ctx.setPractice(false)}>Leave<span className="hide-n"> practice</span></button></div>}</>;
+  if (onboard) return <AppContext.Provider value={ctx}>{strips}<Boundary k={location.hash}><Suspense fallback={<div className="gate" />}><L.onboarding /></Suspense></Boundary><Overlays /></AppContext.Provider>;
   return <AppContext.Provider value={ctx}><a href="#main" className="sr" onClick={e => { e.preventDefault(); document.getElementById('main')?.focus(); }}>Skip to content</a>
     <div className="shell">
       <nav className="side" aria-label="Main"><div className="brand"><img src="/icon.svg" alt="" /><span>Backroom</span></div>{nav.slice(0, -3).map(x => link(x))}<div className="nav-gap" />{nav.slice(-3).map(x => link(x))}</nav>
@@ -60,7 +62,7 @@ const desktop = { on: false }; const cached = () => { try { return JSON.parse(lo
 function QuickAdd({ onClose }) {
   const [f, set] = useState({ title: '', description: '', purchase_cost: null, target_price: null, quantity: 1 }), [files, setFiles] = useState([]), [busy, setBusy] = useState(false), [n, setN] = useState(0); const up = k => v => set(x => ({ ...x, [k]: v }));
   const urls = useMemo(() => files.map(x => URL.createObjectURL(x)), [files]); useEffect(() => () => urls.forEach(u => URL.revokeObjectURL(u)), [urls]);
-  const { connections, settings } = useContext(AppContext), on = connections.filter(c => c.enabled && c.marketplace !== 'other').map(c => c.marketplace), def = settings.listing.defaultMarkets.filter(m => on.includes(m)), to = def.length ? def : on;
+  const { connections, settings } = useContext(AppContext), on = connections.filter(c => c.enabled && (c.mode !== 'api' || (c.status === 'ok' && c.signed_in && c.last_ok_at)) && c.marketplace !== 'other').map(c => c.marketplace), def = settings.listing.defaultMarkets.filter(m => on.includes(m)), to = def.length ? def : on;
   const list = async () => {
     if (!f.title.trim() || !files.length || !f.target_price) return toast('Add a photo, a name and a price to list it.', { kind: 'bad' }); setBusy(true);
     try {

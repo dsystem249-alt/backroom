@@ -4,6 +4,16 @@ A command center for a reselling business that runs on your own PC. Inventory, l
 
 **Setting this up for someone else, or want it running all day?** Use the home server version: `docs/SERVER.md`.
 
+## First-time setup
+
+Create your local admin profile and choose where you sell. Backroom walks through each shop separately. Selecting or clearing a shop in this checklist leaves the actual account alone. **Save for later** puts a **Resume setup** button on Home. Admins can reopen the guide from **Settings → Marketplaces → Set up accounts**.
+
+- For eBay or Etsy, use your own app keys or the browser helper. For Depop, use the helper unless you have approved partner credentials. Sign in on the marketplace and only paste the return address into your own Backroom installation. Use **Test connection**, then check your listing defaults.
+- For browser assistance, pair Chrome or Edge once on the computer running Backroom. Open each seller page in that browser and confirm you see the correct account. Vinted uses copy and paste. Backroom checks the pairing and relies on you to confirm the website login.
+- You can skip a shop or start with inventory alone. Review each listing before enabling automatic actions. See [the connection guide](docs/MARKETPLACE_SETUP.md) for more detail.
+
+The shareable practice shop only uses sample accounts. Keep real keys, passwords, receipts and customer details out of the demo.
+
 ## Install on a PC (Windows, about 3 minutes)
 
 1. Install **Node.js LTS** (version 22.13 or newer) from https://nodejs.org. Accept the defaults.

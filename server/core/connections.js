@@ -21,7 +21,7 @@ export class Connections {
   can(mp, cap) { const r = this.row(mp); return !!r.enabled && ['api', 'practice'].includes(this.capabilities(mp)[ALIAS[cap] || cap]); }
   shape(r) {
     const mp = r.marketplace, M = MARKETS[mp], A = API_ADAPTERS[mp], cr = this.creds(mp);
-    return { marketplace: mp, name: M.name, short: M.short || M.name, color: M.color, access: M.access, enabled: !!r.enabled, mode: r.mode, practice: r.mode === 'practice', status: r.status, account: r.account, capabilities: this.capabilities(mp), last_sync_at: r.last_sync_at, last_ok_at: r.last_ok_at, last_error: r.last_error, note: M.note || '', copy_only: !!M.copyOnly, api_available: !!A, has_keys: !!(cr.clientId || cr.apiKey), signed_in: !!(cr.access_token || cr.refresh_token || cr.apiKey), key_fields: (A?.keyFields || []).map(f => ({ ...f, saved: !!cr[f.name] })), config: J(r.config), waiting: this.db.get("SELECT count(*) n FROM jobs WHERE marketplace=? AND status='blocked'", mp).n, live: this.db.get("SELECT count(*) n FROM listings WHERE marketplace=? AND status IN ('active','update_pending','reserved','delisting','attention')", mp).n, links: { sell: M.sellUrl, sold: M.soldUrl, listings: M.listingsUrl, messages: M.messagesUrl, offers: M.offersUrl } };
+    return { marketplace: mp, name: M.name, short: M.short || M.name, color: M.color, access: M.access, enabled: !!r.enabled, mode: r.mode, practice: r.mode === 'practice', status: r.status, account: r.account, capabilities: this.capabilities(mp), last_sync_at: r.last_sync_at, last_ok_at: r.last_ok_at, last_error: r.last_error, note: M.note || '', copy_only: !!M.copyOnly, api_available: !!A, auth_pending: !!A && this.ctx.settings.raw(`auth:${mp}`)?.expires_at > nowIso(), has_keys: !!(cr.clientId || cr.apiKey), signed_in: !!(cr.access_token || cr.refresh_token || cr.apiKey), key_fields: (A?.keyFields || []).map(f => ({ ...f, saved: !!cr[f.name] })), config: J(r.config), waiting: this.db.get("SELECT count(*) n FROM jobs WHERE marketplace=? AND status='blocked'", mp).n, live: this.db.get("SELECT count(*) n FROM listings WHERE marketplace=? AND status IN ('active','update_pending','reserved','delisting','attention')", mp).n, links: { sell: M.sellUrl, sold: M.soldUrl, listings: M.listingsUrl, messages: M.messagesUrl, offers: M.offersUrl } };
   }
   get(mp) { return this.shape(this.row(mp)); }
   all() { return MARKET_IDS.map(m => this.get(m)); }
@@ -31,17 +31,46 @@ export class Connections {
   }
   disable(mp) {
     const live = this.db.get("SELECT count(*) n FROM listings WHERE marketplace=? AND status IN ('active','update_pending','reserved','delisting','attention')", mp).n, r = this.row(mp);
-    this.set(mp, { enabled: 0, status: 'off', credentials: null, account: '', last_error: null, consecutive_failures: 0, mode: r.mode === 'practice' ? 'practice' : 'assisted' }); for (const j of this.db.all("SELECT id, type FROM jobs WHERE marketplace=? AND status IN ('queued','blocked') AND type LIKE 'sync_%'", mp)) this.ctx.jobs.close(j.id, 'cancelled', 'Marketplace turned off'); this.ctx.notify.resolve(`connection:${mp}`); this.ctx.notify.resolve(`trouble:${mp}`); if (!this.ctx.practice) this.ctx.jobs.unblock(mp); this.ctx.audit.log('disconnect', 'connections', null, `Turned off ${name(mp)} and deleted its saved sign-in`); return { ...this.get(mp), still_live: live };
+    this.ctx.settings.setRaw(`auth:${mp}`, null);
+    this.ctx.settings.set('onboarding', {confirmed: { [mp]: null }});
+    this.set(mp, { enabled: 0, status: 'off', last_ok_at: null, last_sync_at: null, credentials: null, account: '', last_error: null, consecutive_failures: 0, mode: r.mode === 'practice' ? 'practice' : 'assisted' }); for (const j of this.db.all("SELECT id, type FROM jobs WHERE marketplace=? AND status IN ('queued','blocked') AND type LIKE 'sync_%'", mp)) this.ctx.jobs.close(j.id, 'cancelled', 'Marketplace turned off'); this.ctx.notify.resolve(`connection:${mp}`); this.ctx.notify.resolve(`trouble:${mp}`); if (!this.ctx.practice) this.ctx.jobs.unblock(mp); this.ctx.audit.log('disconnect', 'connections', null, `Turned off ${name(mp)} and deleted its saved sign-in`); return { ...this.get(mp), still_live: live };
   }
   saveKeys(mp, keys) {
-    const A = API_ADAPTERS[mp]; if (!A || this.ctx.practice) throw new AppError(`${name(mp)} doesn’t use keys.`); const c = this.creds(mp); for (const f of A.keyFields) if (keys[f.name] !== undefined && String(keys[f.name]).trim()) c[f.name] = String(keys[f.name]).trim().slice(0, 4000); const miss = A.keyFields.filter(f => !f.optional && !c[f.name]); if (miss.length) throw new AppError(`Add your ${miss.map(f => f.label).join(' and ')}.`); if (!A.keyFields.some(f => c[f.name])) throw new AppError('Paste at least one key.');
-    this.set(mp, { credentials: this.ctx.vault.seal(c), mode: 'api', enabled: 1, status: c.access_token || c.apiKey ? 'ok' : 'setup' }); this.ctx.audit.log('keys', 'connections', null, `Saved ${name(mp)} keys`); return this.get(mp);
+    const A = API_ADAPTERS[mp];
+    if (!A || this.ctx.practice) throw new AppError(`${name(mp)} doesn’t use keys.`);
+    const previous = this.creds(mp);
+    const incoming = {};
+    for (const f of A.keyFields) {
+      const value = String(keys[f.name] ?? '').trim();
+      if (value) incoming[f.name] = value.slice(0, 4000);
+    }
+    if (!Object.keys(incoming).length) throw new AppError('Paste at least one key.');
+    const c = { ...previous, ...incoming };
+    if (mp === 'depop') {
+      if (incoming.apiKey && (incoming.clientId || incoming.clientSecret)) throw new AppError('Choose an API key or a Client ID and secret.');
+      if (incoming.apiKey) { delete c.clientId; delete c.clientSecret; }
+      else { delete c.apiKey; }
+      if (!c.apiKey && !(c.clientId && c.clientSecret)) throw new AppError('Enter both the Depop Client ID and Client secret, or an API key.');
+    }
+    const miss = A.keyFields.filter(f => !f.optional && !c[f.name]);
+    if (miss.length) throw new AppError(`Add your ${miss.map(f => f.label).join(' and ')}.`);
+    // A new app registration cannot inherit another app's access or approval.
+    const changed = A.keyFields.some(f => c[f.name] !== previous[f.name]);
+    if (changed) {
+      delete c.access_token; delete c.refresh_token; delete c.expires_at;
+      this.ctx.settings.setRaw(`auth:${mp}`, null);
+    }
+    const patch = changed ? { account:'', last_ok_at:null, last_sync_at:null, last_error:null } : {};
+    this.set(mp, { ...patch, credentials: this.ctx.vault.seal(c), mode:'api', enabled:1,
+      status: !changed && this.row(mp).mode === 'api' ? this.row(mp).status : 'setup' });
+    this.ctx.audit.log('keys', 'connections', null, `Saved ${name(mp)} keys`);
+    return this.get(mp);
   }
   authStart(mp) { const A = API_ADAPTERS[mp]; if (!A?.authUrl || this.ctx.practice) throw new AppError(`${name(mp)} doesn’t have a sign-in to connect.`); const state = token(18); this.ctx.settings.setRaw(`auth:${mp}`, { state, expires_at: addMs(30 * MIN) }); const cfg = { ...J(this.row(mp).config), ...this.creds(mp) }; return { url: this.user(() => A.authUrl(cfg, state, A.redirect)) }; }
   /** Finish sign-in with the address (or code) the seller was sent to. The one-time state is checked by the adapter. */
   async authFinish(mp, pasted) {
     const A = API_ADAPTERS[mp], s = this.ctx.settings.raw(`auth:${mp}`); if (!A?.exchange) throw new AppError(`${name(mp)} doesn’t have a sign-in to connect.`); if (!s || s.expires_at < nowIso()) throw new AppError('That sign-in took too long. Start it again.', 409, { code: 'expired' }); if (!String(pasted || '').trim()) throw new AppError('Paste the address you landed on after signing in.');
-    const old = this.creds(mp), next = await this.user(() => A.exchange({ ...J(this.row(mp).config), ...old }, String(pasted).trim(), s.state, A.redirect)); this.ctx.settings.setRaw(`auth:${mp}`, null); this.set(mp, { credentials: this.ctx.vault.seal({ ...old, ...next }), mode: 'api', enabled: 1 }); await this.test(mp); this.ctx.audit.log('connect', 'connections', null, `Signed in to ${name(mp)}`); return this.get(mp);
+    const old = this.creds(mp), next = await this.user(() => A.exchange({ ...J(this.row(mp).config), ...old }, String(pasted).trim(), s.state, A.redirect)); this.ctx.settings.setRaw(`auth:${mp}`, null); this.set(mp, { credentials: this.ctx.vault.seal({ ...old, ...next }), mode: 'api', enabled: 1, account: '', status: 'setup', last_ok_at: null }); await this.test(mp); this.ctx.audit.log('connect', 'connections', null, `Signed in to ${name(mp)}`); return this.get(mp);
   }
   /** Turn marketplace errors into messages the settings screen can show. */
   user(f) { const bad = e => { if (e instanceof MarketError) throw new AppError(e.message, e.kind === 'auth' ? 409 : 502, { code: e.kind }); throw e; }; try { const r = f(); return r?.then ? r.catch(bad) : r; } catch (e) { bad(e); } }

@@ -39,7 +39,7 @@ function Look() {
 }
 function Marketplaces() {
   const { connections, practice } = useApp(), { query } = useRoute(); const [open, setOpen] = useState(query.open || query.connect || null);
-  return <>{practice && <Banner title="You’re in practice mode">Every marketplace here is simulated. Leave practice mode to connect your real accounts.</Banner>}{connections.filter(c => c.marketplace !== 'other').map(c => <MarketConnect key={c.marketplace} m={c} open={open === c.marketplace} onOpen={setOpen} />)}</>;
+  return <><Card><div className="inline between"><div><h3>Account setup</h3><p className="muted small">Connect your shops one at a time or finish a saved setup.</p></div><Button kind="primary" onClick={() => go('/onboarding')}>Set up accounts</Button></div></Card>{practice && <Banner title="You’re in practice mode">Every marketplace here is simulated. Leave practice mode to connect your real accounts.</Banner>}{connections.filter(c => c.marketplace !== 'other').map(c => <MarketConnect key={c.marketplace} m={c} open={open === c.marketplace} onOpen={setOpen} />)}</>;
 }
 function Extension() {
   const d = useApi('/ext/devices'), [code, setCode] = useState(null), [busy, run] = useBusy(); useEffect(() => { if (!code) return; const t = setInterval(d.reload, 3000); return () => clearInterval(t); }, [code, d.reload]);
