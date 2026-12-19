@@ -132,7 +132,9 @@ export class Listings {
     const l = this.row(id), item = this.ctx.inventory.row(l.item_id), now = nowIso(), L = this.build(l, item);
     if (url && !/^https?:\/\//i.test(url)) url = null; if (meta) this.meta(id, meta); this.meta(id, { sent: { title: L.title, description: L.description }, end_requested: null });
     const r = this.set(id, { status: 'active', external_id: externalId || l.external_id, url: url || l.url || (externalId ? MARKETS[l.marketplace].listingUrl(externalId) : null), live_price: price ?? L.price, live_quantity: quantity ?? Math.max(1, L.quantity), listed_at: l.listed_at || now, ended_at: null, publish_at: null, verified_at: now, verified_by: by, error: null }, 'Listed', by === 'marketplace' ? `Confirmed by ${name(l.marketplace)}` : `Confirmed by ${by === 'extension' ? 'the browser extension' : 'you'}`);
-    this.resolve(id); this.ctx.emit('items'); if (J(l.meta).end_requested) this.end([id], 'You asked to remove it'); else this.syncItem(l.item_id); return r;
+    this.resolve(id); this.ctx.emit('items'); const ask = J(l.meta).end_requested;
+    // A sale asked for this removal, but the order may have been canceled since. Then the listing can stay.
+    if (ask && !(ask.sale && this.available(item) > 0)) this.end([id], ask.reason || 'You asked to remove it', { orderId: ask.orderId, sale: !!ask.sale }); else this.syncItem(l.item_id); return r;
   }
   ended(id, { reason = 'Removed', by = 'marketplace', sale = false, orderId } = {}) {
     const l = this.row(id); if (['delisted', 'sold'].includes(l.status)) return l; if (orderId) this.meta(id, { ended_for_order: orderId });
@@ -147,14 +149,46 @@ export class Listings {
     this.db.tx(() => { for (const id of ids) {
       const l = this.row(id); if (['delisted', 'sold'].includes(l.status)) { out.skipped.push({ id, reason: 'Already ended' }); continue; }
       if (['draft', 'failed', 'publishing'].includes(l.status) && !l.external_id) {
-        const j = this.job(id); if (j?.status === 'running') { this.meta(id, { end_requested: true }); out.queued++; continue; }
+        const j = this.job(id); if (j?.status === 'running' || this.mayBePosted(j)) { this.endLater(l, { reason, orderId, sale }); out.queued++; continue; }
         // A failed publish may have reached the marketplace before the connection dropped, so check instead of assuming.
-        if (l.status !== 'failed' || !this.ctx.jobs.maybePublished(id)) { this.ctx.jobs.cancelFor(id, null, reason); if (orderId) this.meta(id, { ended_for_order: orderId }); this.set(id, { status: 'delisted', ended_at: nowIso(), ended_reason: 'Never posted', publish_at: null }, 'Closed before posting', reason); this.ctx.notify.resolve(`publish:${id}`); out.done++; continue; }
+        if (l.status !== 'failed' || !this.ctx.jobs.maybePublished(id)) { this.ctx.jobs.cancelFor(id, null, reason); this.meta(id, { end_requested: null, ...(orderId ? { ended_for_order: orderId } : {}) }); this.set(id, { status: 'delisted', ended_at: nowIso(), ended_reason: 'Never posted', publish_at: null }, 'Closed before posting', reason); this.ctx.notify.resolve(`publish:${id}`); out.done++; continue; }
       }
       this.ctx.jobs.cancelFor(id, ['update', 'set_quantity', 'publish', 'verify'], 'Listing is being removed'); this.set(id, { status: 'delisting', ended_reason: reason }, 'Removal started', reason);
       const j = this.ctx.jobs.add('delist', { marketplace: l.marketplace, listing_id: id, item_id: l.item_id, order_id: orderId, payload: { reason, sale, relist }, dedupe: `delist:${id}`, priority: priority ?? (sale ? 1 : 4), max_attempts: 6 });
       if (j.existed && sale) this.db.update('jobs', j.id, { payload: { ...J(j.payload), reason, sale }, order_id: orderId || null, priority: 1, run_at: j.status === 'queued' ? nowIso() : j.run_at }); out.queued++;
     } }); this.ctx.emit('items'); return out;
+  }
+  /** Waiting on a person or the browser, and the final button may already have been pressed. */
+  mayBePosted(j) {
+    if (j?.type !== 'publish' || j.status !== 'needs_you') return false;
+    const p = J(this.db.get('SELECT payload FROM jobs WHERE id=?', j.id).payload);
+    return !!(p.auto_started || p.by_hand || p.restore_review);
+  }
+  /** Remove it as soon as it's known to be up. Until then it is never called removed. */
+  endLater(l, { reason, orderId, sale }) {
+    const old = J(l.meta).end_requested || {};
+    this.meta(l.id, { end_requested: { reason, sale: sale || !!old.sale, orderId: orderId || old.orderId || null } });
+    const j = this.job(l.id), p = j && J(this.db.get('SELECT payload FROM jobs WHERE id=?', j.id).payload);
+    // While the browser is still finishing it reports back by itself. Otherwise only the seller can tell.
+    if (j?.status === 'needs_you' && (p.auto_failed || !p.auto_started)) this.askIfPosted(l.id);
+  }
+  askIfPosted(id) {
+    const l = this.row(id), item = this.ctx.inventory.row(l.item_id), sale = !!J(l.meta).end_requested?.sale, mk = name(l.marketplace);
+    this.ctx.notify.send(sale ? 'duplicate_risk' : 'needs_you', `Check if ${item.title} went up on ${mk}`, {
+      body: `${sale ? 'It sold elsewhere while it was being posted' : 'You removed it while it was being posted'}. If it’s on ${mk}, paste its link so Backroom can take it down.`,
+      link: `#/by-hand/${id}`, key: `risk:${id}`, priority: sale ? 'critical' : 'high'
+    });
+  }
+  /** Closed here before the marketplace's answer arrived, and now it turns out to be up. Save the link, then take it down. */
+  postedAfterAll(id, { url, external_id, by }) {
+    const l = this.row(id);
+    if (url) { const p = this.ctx.connections.parseListing(url); if (!p || p.marketplace !== l.marketplace) throw new AppError(`That link isn’t a ${name(l.marketplace)} listing.`); external_id ||= p.external_id; }
+    return this.db.tx(() => {
+      const sale = this.available(this.ctx.inventory.row(l.item_id)) < 1;
+      this.meta(id, { end_requested: { reason: l.ended_reason === 'Never posted' ? 'It went up after it was closed here' : l.ended_reason, sale, orderId: J(l.meta).ended_for_order || null } });
+      this.live(id, { externalId: external_id, url, by });
+      return this.shape(this.row(id));
+    });
   }
   clone(l, extra = {}) { const m = J(l.meta); return this.create(l.item_id, l.marketplace, { title: l.title, description: l.description, price: l.price, quantity: l.quantity, overrides: J(l.overrides), allow_below_minimum: true, meta: m.config ? { config: m.config } : {}, ...extra }); }
   relist(ids) {
@@ -242,6 +276,7 @@ export class Listings {
   confirm(id, { state = 'active', url, external_id, by = 'you', price } = {}) {
     if (!['active', 'ended', 'sold'].includes(state)) throw new AppError('Choose active, ended or sold.'); const l = this.row(id);
     if (url) { const p = this.ctx.connections.parseListing(url); if (!p || p.marketplace !== l.marketplace) throw new AppError(`That link isn’t a ${name(l.marketplace)} listing.`); external_id ||= p.external_id; }
+    if (state === 'active' && l.status === 'delisted' && !l.external_id && external_id && this.available(this.ctx.inventory.row(l.item_id)) < 1) return this.postedAfterAll(id, { url, external_id, by });
     const j = this.job(id); const matches = j && ((j.type === 'publish' && state === 'active') || (j.type === 'delist' && state !== 'active')); if (matches && j.status === 'running') throw new AppError('Backroom is working on this right now. Try again in a moment.', 409);
     return this.db.tx(() => {
       if (state === 'active') {

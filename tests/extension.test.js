@@ -26,7 +26,7 @@ function makeCtx() {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'br-ext-')), ctx = { dir, practice: false, emit() {}, closed: false, done: [], confirmed: [] };
   ctx.db = new DB(path.join(dir, 't.db')); ctx.db.migrate(); ctx.vault = new Vault(dir); ctx.settings = new Settings(ctx); ctx.audit = new Audit(ctx); ctx.notify = new Notify(ctx); ctx.pricing = new Pricing(ctx); ctx.inventory = new Inventory(ctx); ctx.photos = new Photos(ctx);
   ctx.listings = { forItem: () => [], syncItem() {}, confirm: (id, b) => ctx.confirmed.push({ id, ...b }) };
-  ctx.jobs = { complete: (id, b) => { ctx.done.push({ id, ...b }); ctx.db.update('jobs', id, { status: 'succeeded' }); return { ok: true }; } };
+  ctx.jobs = { late: () => null, complete: (id, b) => { ctx.done.push({ id, ...b }); ctx.db.update('jobs', id, { status: 'succeeded' }); return { ok: true }; } };
   ctx.ext = new Ext(ctx);
   ctx.make = (type, mp = 'poshmark', o = {}) => {
     const item = ctx.inventory.create({ title: 'Blue Wool Coat', description: 'Warm wool coat.\nNo stains.', brand: 'Pendleton', condition: 'Good', size: 'M', color: 'Blue', category: 'Women', subcategory: 'Jackets & Coats', target_price: 4500, purchase_cost: 800, ...o.item }); ctx.photos.add(item.id, PNG); ctx.photos.add(item.id, PNG);

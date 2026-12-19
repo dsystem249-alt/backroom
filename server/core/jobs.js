@@ -69,6 +69,9 @@ export class Jobs {
     else if (!SYNC.includes(j.type)) N.send('sync_failed', `${JOB_LABEL[j.type]} failed on ${mk}`, { body: msg, link, key: `jobfail:${j.type}:${j.marketplace}` });
   }
   needsYou(j, r) {
+    // Removal was asked for while this was being prepared. Nothing has been posted yet, so just close it.
+    const ask = j.type === 'publish' && J(this.ctx.listings.row(j.listing_id).meta).end_requested;
+    if (ask) { this.db.update('jobs', j.id, { status: 'needs_you' }); this.ctx.listings.end([j.listing_id], ask.reason, { orderId: ask.orderId, sale: ask.sale }); return; }
     this.db.update('jobs', j.id, { status: 'needs_you', url: r.url || null, instructions: r.instructions || '', last_error: null }); this.log(j.id, 'Waiting for you'); const l = j.listing_id && this.db.get('SELECT l.*, i.title it FROM listings l JOIN items i ON i.id=l.item_id WHERE l.id=?', j.listing_id), sale = J(j.payload).sale;
     const title = sale && j.type === 'delist' ? `Remove ${l.it} from ${name(j.marketplace)} now` : l ? `${JOB_LABEL[j.type]}: ${l.it} on ${name(j.marketplace)}` : `${JOB_LABEL[j.type]} on ${name(j.marketplace)}`;
     if (this.ctx.handsfree?.will(this.row(j.id)) && this.ctx.handsfree.browserSeen()) return this.ctx.emit('jobs'); // the browser will do it; problems are announced then
@@ -98,14 +101,26 @@ export class Jobs {
   cancel(id) {
     const j = this.row(id); if (!['queued', 'needs_you', 'blocked'].includes(j.status)) throw new AppError(j.status === 'running' ? 'This is running right now, so it can’t be stopped safely.' : 'This task is already finished.', 409);
     const l = j.listing_id && this.ctx.listings.row(j.listing_id); this.close(id, 'cancelled', 'Canceled by you');
-    if (l && j.type === 'publish') this.ctx.listings.set(l.id, { status: 'draft', publish_at: null }, 'Canceled before posting');
+    if (l && j.type === 'publish') {
+      // Removal was already asked for, and canceling says it never went up.
+      const ask = J(l.meta).end_requested;
+      if (ask) { this.ctx.listings.meta(l.id, { end_requested: null, ended_for_order: ask.orderId || null }); this.ctx.listings.set(l.id, { status: 'delisted', ended_at: nowIso(), ended_reason: 'Never posted', publish_at: null }, 'Closed before posting', 'You said it isn’t up'); this.ctx.listings.resolve(l.id); }
+      else this.ctx.listings.set(l.id, { status: 'draft', publish_at: null }, 'Canceled before posting');
+    }
     if (l && j.type === 'delist') { this.ctx.listings.set(l.id, { status: 'attention', error: 'You canceled the removal, so it may still be live.' }, 'Removal canceled'); if (this.ctx.listings.available(this.ctx.inventory.row(l.item_id)) < 1) this.ctx.listings.risk(l, this.ctx.inventory.row(l.item_id), `Nothing is left to sell, but ${name(l.marketplace)} may still show it.`); }
     if (l && ['update', 'set_quantity'].includes(j.type)) this.ctx.listings.set(l.id, { status: 'attention', error: `Changes weren’t sent to ${name(l.marketplace)}.` }, 'Update canceled');
     if (j.type === 'offer_respond') this.ctx.offers.responseFailed(J(j.payload).offer_id, 'Canceled'); if (j.type === 'message_send') this.ctx.messages.sendFailed(J(j.payload).message_id); return this.get(id);
   }
+  /** A posting that was canceled here, but whose page is now up. Refusing this news would leave a live listing nobody is watching. */
+  late(id, { url, external_id } = {}) {
+    if (!url && !external_id) return null;
+    return this.db.get(`SELECT j.* FROM jobs j JOIN listings l ON l.id=j.listing_id
+      WHERE j.id=? AND j.type='publish' AND j.status='cancelled' AND l.status='delisted' AND l.external_id IS NULL`, id) || null;
+  }
   /** The seller (or the extension, after seeing the page) says a hand-finished step is done. */
   complete(id, { url, external_id, state, by = 'you', sent } = {}) {
-    const j = this.row(id); if (!['needs_you', 'blocked', 'failed'].includes(j.status)) throw new AppError('This task isn’t waiting for you.', 409); const p = J(j.payload), L = this.ctx.listings;
+    const j = this.row(id); if (this.late(id, { url, external_id })) { this.ctx.listings.postedAfterAll(j.listing_id, { url, external_id, by }); this.log(id, 'It had been posted after all, so it’s being removed'); return this.get(id); }
+    if (!['needs_you', 'blocked', 'failed'].includes(j.status)) throw new AppError('This task isn’t waiting for you.', 409); const p = J(j.payload), L = this.ctx.listings;
     return this.db.tx(() => {
       if (j.type === 'publish') L.confirm(j.listing_id, { state: 'active', url, external_id, by }); else if (j.type === 'delist') L.confirm(j.listing_id, { state: state || 'ended', by });
       else if (j.type === 'update') { const l = L.row(j.listing_id), b = L.build(l); L.updated(l.id, { price: p.price ?? b.price, title: b.title, description: b.description, by }); } else if (j.type === 'set_quantity') { const l = L.row(j.listing_id); L.updated(l.id, { quantity: p.quantity ?? L.build(l).quantity, by }); }
