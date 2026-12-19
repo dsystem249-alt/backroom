@@ -11,6 +11,15 @@ export default function ByHand({ id }) {
   if (r.error) return <Page title="List it yourself" back="/inventory"><ErrorState error={r.error} retry={r.reload} /></Page>; if (!l || !i) return <Page title="List it yourself"><Skeleton rows={5} /></Page>;
   const mk = marketName(l.marketplace), p = l.preview, M = meta.data?.markets?.[l.marketplace]; const photos = (p.photos || []).filter(Boolean);
   if (['active', 'update_pending'].includes(l.status)) return <Page title={i.title} back={`/inventory/${i.id}`}><Card><div className="empty"><div className="ic" style={{ background: 'var(--good-soft)', color: 'var(--good-text)' }}><Check size={26} /></div><h2>It’s live on {mk}</h2><p>Backroom will take it down if it sells somewhere else.</p><Button kind="primary" onClick={() => go('/home')}>Done</Button></div></Card></Page>;
+  // Removal was asked for while it was being posted, and only the seller can see whether it went up.
+  const ending = l.meta?.end_requested;
+  if (ending && l.job?.status === 'needs_you') return <Page title={`Is it on ${mk}?`} back={`/inventory/${i.id}`}><div className="byhand stack">
+    <div className="inline nowrap"><Photo file={i.photos?.[0]?.file} size={60} /><div className="grow"><div className="strong">{i.title}</div><Market id={l.marketplace} /></div></div>
+    <Banner kind={ending.sale ? 'bad' : 'warn'} title={ending.sale ? 'This already sold somewhere else' : 'You removed this while it was being posted'}>It may have gone up on {mk}. Check your listings there, then tell Backroom.</Banner>
+    <div><Button icon={ExternalLink} href={M?.listingsUrl || l.url} target="_blank" rel="noreferrer">Open my {mk} listings</Button></div>
+    <Card title="Yes, it’s there"><div className="stack"><Field label={`${mk} link`} hint="Backroom saves the link and starts taking it down."><Input type="url" inputMode="url" value={url} onChange={setUrl} placeholder="https://" autoComplete="off" /></Field><Button kind="primary" busy={busy} disabled={!url.trim()} onClick={() => run(async () => { await api(`/listings/${id}/confirm`, { body: { state: 'active', url: url.trim() } }); go('#/listings?view=tasks'); }, 'Taking it down')} block>Take it down</Button></div></Card>
+    <Card title="No, it isn’t there"><Button busy={busy} onClick={() => run(async () => { await api(`/jobs/${l.job.id}/cancel`, { method: 'POST' }); go(`/inventory/${i.id}`); }, 'Closed')} block>It never went up</Button></Card>
+  </div></Page>;
   const price = String(p.price % 100 ? (p.price / 100).toFixed(2) : p.price / 100), F = [['Title', p.title], ['Description', p.description], ['Price', money(p.price), price], ['Category', p.category], ['Brand', i.brand], ['Size', i.size], ['Condition', p.condition], ['Color', i.color], ['Quantity', p.quantity > 1 ? String(p.quantity) : '']].filter(x => x[1]);
   const save = () => run(async () => {
     const files = []; for (const [n, f] of photos.entries()) { const b = await (await fetch(fileUrl(f))).blob(); files.push(new File([b], `${(i.title || 'photo').replace(/[^\w]+/g, '-').slice(0, 30)}-${n + 1}.${f.split('.').pop()}`, { type: b.type })); }

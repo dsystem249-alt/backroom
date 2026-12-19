@@ -31,6 +31,8 @@ On a Mac, open `Start Backroom.command`. On Linux, run `./start.sh`.
 
 Poshmark, Mercari, Facebook Marketplace, Depop and Vinted don't offer ordinary sellers an API, so the extension does the typing. You can press the final button yourself, or turn on hands-free mode and let it do everything, the way Flyp does.
 
+**Before you turn on hands-free mode,** read [what each marketplace allows](docs/MARKETPLACE_RULES.md). Most ban automation and can close an account over it, and Vinted doesn't allow US resellers.
+
 1. In Chrome or Edge open `chrome://extensions` and turn on **Developer mode**.
 2. Choose **Load unpacked** and pick the `extension` folder.
 3. In Backroom, open Settings, Browser and hands-free, and get a pairing code. Type it into the extension.
@@ -64,6 +66,7 @@ Restoring a backup puts pending listing work on hold. Check each marketplace bef
 | `docs/SELLER_CARD.md` | One page for the person who sells |
 | `docs/USER_GUIDE.md` | How to do everything |
 | `docs/MARKETPLACE_SETUP.md` | Getting eBay and Etsy keys |
+| [`docs/MARKETPLACE_RULES.md`](docs/MARKETPLACE_RULES.md) | What each marketplace allows: reselling, bots and automation |
 | `docs/INTEGRATION_STATUS.md` | What works on each marketplace today |
 | `docs/PARITY.md` | Feature by feature against Flyp |
 | `docs/LIMITATIONS.md` | What it can't do, and why |

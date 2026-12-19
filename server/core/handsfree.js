@@ -36,6 +36,7 @@ export class HandsFree {
   again(id) {
     const j = this.db.get("SELECT * FROM jobs WHERE id=? AND status='needs_you'", id);
     if (!j) throw new AppError('That task is already finished.', 409);
+    if (j.type === 'publish' && J(this.ctx.listings.row(j.listing_id).meta).end_requested) throw new AppError('This listing is being removed, so it won’t be posted again. Check whether it went up first.', 409);
     const payload = J(j.payload), restored = payload.restore_review;
     delete payload.auto_failed;
     delete payload.auto_started;
@@ -81,7 +82,7 @@ export class HandsFree {
         throw new AppError('This task is already underway, stopped or complete.', 409, { code: 'not_waiting' });
       }
       const item = this.ctx.inventory.row(j.item_id);
-      if (this.ctx.listings.available(item) < 1 || this.ctx.listings.row(j.listing_id).status !== 'publishing') {
+      if (this.ctx.listings.available(item) < 1 || this.ctx.listings.row(j.listing_id).status !== 'publishing' || J(this.ctx.listings.row(j.listing_id).meta).end_requested) {
         throw new AppError('This item is no longer available to post.', 409, { code: 'not_waiting' });
       }
       this.db.update('jobs', id, { payload: { ...p, auto_started: nowIso() } });
@@ -93,7 +94,9 @@ export class HandsFree {
     return this.fail(j, p, String(reason || 'It didn’t finish.').slice(0, 300), name);
   }
   fail(j, p, reason, name) {
-    this.db.update('jobs', j.id, { payload: { ...p, auto_failed: reason }, last_error: reason }); this.ctx.jobs.log(j.id, `Hands-free stopped: ${reason}`); const it = j.item_id && this.ctx.inventory.row(j.item_id), risky = j.type === 'delist' && p.sale;
+    this.db.update('jobs', j.id, { payload: { ...p, auto_failed: reason }, last_error: reason }); this.ctx.jobs.log(j.id, `Hands-free stopped: ${reason}`);
+    if (j.type === 'publish' && J(this.ctx.listings.row(j.listing_id).meta).end_requested) { this.ctx.listings.askIfPosted(j.listing_id); this.ctx.emit('jobs'); return { ok: true }; }
+    const it = j.item_id && this.ctx.inventory.row(j.item_id), risky = j.type === 'delist' && p.sale;
     const verb = { publish: 'list', delist: 'remove', update: 'update', set_quantity: 'change the quantity of', verify: 'check' }[j.type]; this.ctx.notify.send(risky ? 'duplicate_risk' : 'needs_you', j.type === 'publish' && it ? `${it.title} didn’t post to ${name}` : it && verb ? `Couldn’t ${verb} ${it.title} on ${name}` : `${name} needs you to finish a step`, { body: j.type === 'publish' && it ? this.ctx.listings.whereElse(it.id, reason) : reason, link: j.type === 'publish' ? `#/by-hand/${j.listing_id}` : `#/listings?view=tasks&task=${j.id}`, key: `job:${j.id}`, ...(risky ? {} : { priority: 'high' }) }); this.ctx.emit('jobs'); return { ok: true };
   }
   hold(mp, kind) {
@@ -108,13 +111,18 @@ export class HandsFree {
     }
   }
 
+  /** What a row on the sold page says about its order. */
+  facts(mp, r) {
+    const text = r.status_text || '', paid = mp !== 'facebook' && !/pending/i.test(text);
+    return { external_id: r.external_id, url: r.url, buyer: r.buyer, sold_at: r.sold_at, fulfillment_status: FULFILL.find(([x]) => x.test(text))?.[1], payment_status: paid ? 'confirmed' : 'awaiting' };
+  }
   /** Orders seen on the sold page. Only a clear match to a live listing is booked; anything else waits for review. */
   sales({ marketplace: mp, rows } = {}) {
     if (!this.on(mp)) throw new AppError('Hands-free mode is off for this marketplace.', 409); if (!Array.isArray(rows)) throw new AppError('Nothing was sent.'); const name = MARKETS[mp].name, out = { booked: 0, updated: 0, review: 0, read: 0 };
     const state = this.ctx.settings.raw('handsfree_sales', {}), me = state[mp] || { seen: [] }, first = !me.baseline, seen = new Set(me.seen), unsure = [];
     for (const r0 of rows.slice(0, 500)) {
-      const r = this.ctx.ext.cleanRow(mp, 'sales', r0); if (!r) continue; out.read++; const text = r.status_text, known = this.db.get('SELECT id, refunded, order_status FROM orders WHERE marketplace=? AND external_id=?', mp, r.external_id), gone = /cancel|refund|return/i.test(text), paid = mp !== 'facebook' && !/pending/i.test(text);
-      const n = { external_id: r.external_id, url: r.url, buyer: r.buyer, sold_at: r.sold_at, fulfillment_status: FULFILL.find(([x]) => x.test(text))?.[1], ...(paid ? { payment_status: 'confirmed' } : { payment_status: 'awaiting' }) };
+      const r = this.ctx.ext.cleanRow(mp, 'sales', r0); if (!r) continue; out.read++; const text = r.status_text, known = this.db.get('SELECT id, refunded, order_status FROM orders WHERE marketplace=? AND external_id=?', mp, r.external_id), gone = /cancel|refund|return/i.test(text);
+      const n = this.facts(mp, r);
       if (known) { if (/cancel/i.test(text)) n.order_status = 'canceled';
         else if (gone) {
           if (known.refunded || ['canceled', 'returned'].includes(known.order_status)) continue;
@@ -127,9 +135,9 @@ export class HandsFree {
         } this.ctx.orders.ingest(mp, n); out.updated++; seen.add(r.external_id); continue; }
       if (seen.has(r.external_id)) continue; const l = gone ? null : this.match(mp, r, r0?.listing_external_id);
       if (l) { const price = r.price ?? l.live_price ?? l.price ?? 0; this.ctx.orders.ingest(mp, { ...n, subtotal: price, notes: r.price == null ? 'The sold page didn’t show a price, so this is the listed price.' : '', lines: [{ external_listing_id: l.external_id, title: r.title || l.it, quantity: 1, unit_price: price }] }); out.booked++; }
-      else if (!first && !gone) unsure.push(r); seen.add(r.external_id);
+      else if (!first && !gone) unsure.push({ ...r, sold_at: r.sold_at || nowIso() }); seen.add(r.external_id);
     }
-    if (unsure.length) { this.ctx.ext.importRows({ marketplace: mp, kind: 'sales', rows: unsure }); out.review = unsure.length; }
+    if (unsure.length) { this.ctx.ext.importRows({ marketplace: mp, kind: 'sales', rows: unsure }, { fresh: true }); out.review = unsure.length; }
     state[mp] = { at: nowIso(), read: out.read, baseline: me.baseline || out.read > 0, seen: [...seen].slice(-3000) }; this.ctx.settings.setRaw('handsfree_sales', state);
     if (out.booked) this.ctx.audit.log('sync', 'orders', null, `Found ${out.booked} new ${out.booked === 1 ? 'sale' : 'sales'} on ${name}`, { actor: 'browser extension' }); this.ctx.emit('connections'); return out;
   }

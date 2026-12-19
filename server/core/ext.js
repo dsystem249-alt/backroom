@@ -73,7 +73,7 @@ export class Ext {
   }
   /** `by` is 'extension' only when the page itself showed the result, otherwise 'you' for the seller's own word. */
   async complete(id, b = {}) {
-    const j = this.waiting(id), by = b.by === 'extension' ? 'extension' : 'you', out = { by };
+    const by = b.by === 'extension' ? 'extension' : 'you', out = { by }, j = this.ctx.jobs.late(id, b) || this.waiting(id);
     if (b.url) { out.url = this.marketUrl(j.marketplace, b.url); }
     if (b.external_id) { out.external_id = str(b.external_id, 200); if (!/^[\w.:-]+$/.test(out.external_id)) throw new AppError('That listing number doesn’t look right.'); }
     if (j.type === 'publish') {
@@ -93,17 +93,18 @@ export class Ext {
   }
 
   // ---- imports: rows wait for review in the app and change nothing until then ----
-  importRows({ marketplace, kind, rows } = {}) {
+  importRows({ marketplace, kind, rows } = {}, { fresh = false } = {}) {
     if (!Object.hasOwn(MARKETS, marketplace) || MARKETS[marketplace].hidden) throw new AppError('Unknown marketplace.'); if (!['listings', 'sales'].includes(kind)) throw new AppError('Unknown import type.');
     if (!Array.isArray(rows) || !rows.length) throw new AppError('Nothing to import was found on that page.'); if (rows.length > MAX_ROWS) throw new AppError(`Send at most ${MAX_ROWS} rows at a time.`);
     const clean = rows.map(r => this.cleanRow(marketplace, kind, r)).filter(Boolean); if (!clean.length) throw new AppError('Nothing to import was found on that page.');
+    if (fresh) for (const r of clean) r.fresh = true; // a sale that just happened, not history: booking it moves stock
     return this.db.tx(() => {
       const source = `extension:${marketplace}`, ex = this.db.get("SELECT * FROM imports WHERE status='waiting' AND kind=? AND source=? ORDER BY id DESC", kind, source);
       const map = new Map((ex ? J(ex.summary).rows || [] : []).map(r => [r.external_id, r]));
       for (const r of clean) { const old = map.get(r.external_id); map.set(r.external_id, old ? { ...old, ...Object.fromEntries(Object.entries(r).filter(([, v]) => v !== '' && v != null && !(Array.isArray(v) && !v.length))) } : r); }
       const all = [...map.values()].slice(0, 5000), summary = { marketplace, rows: all, count: all.length };
       const id = ex ? (this.db.update('imports', ex.id, { summary }), ex.id) : this.db.insert('imports', { kind, source, filename: null, status: 'waiting', summary, created_at: nowIso() });
-      this.ctx.notify.send('needs_you', `${all.length} ${kind === 'sales' ? (all.length === 1 ? 'sale' : 'sales') : (all.length === 1 ? 'listing' : 'listings')} from ${MARKETS[marketplace].name} to review`, { body: 'Nothing is added until you check them.', link: `#/import?waiting=${id}`, key: `ext-import-${id}` });
+      this.ctx.notify.send('needs_you', `${all.length} ${kind === 'sales' ? (all.length === 1 ? 'sale' : 'sales') : (all.length === 1 ? 'listing' : 'listings')} from ${MARKETS[marketplace].name} to review`, { ...(all.some(r => r.fresh) ? { priority: 'high', body: 'Backroom couldn’t tell which item sold, so it may still be for sale elsewhere. Check it now.' } : { body: 'Nothing is added until you check them.' }), link: `#/import?waiting=${id}`, key: `ext-import-${id}` });
       return { id, received: clean.length, waiting: all.length, skipped: rows.length - clean.length };
     });
   }
@@ -111,7 +112,7 @@ export class Ext {
     if (!r || typeof r !== 'object') return null; const external_id = str(r.external_id, 200); if (!/^[\w.:-]+$/.test(external_id)) return null;
     let url = null; try { url = r.url ? this.marketUrl(mp, r.url) : null; } catch { url = null; }
     const base = { external_id, url, title: str(r.title, 300), price: int(r.price), status: ['active', 'sold', 'ended'].includes(r.status) ? r.status : kind === 'sales' ? 'sold' : 'unknown' };
-    if (kind === 'sales') return { ...base, sold_at: r.sold_at && !Number.isNaN(Date.parse(r.sold_at)) ? new Date(r.sold_at).toISOString() : null, buyer: str(r.buyer, 100), status_text: str(r.status_text, 60) };
+    if (kind === 'sales') return { ...base, sold_at: r.sold_at && !Number.isNaN(Date.parse(r.sold_at)) ? new Date(r.sold_at).toISOString() : null, buyer: str(r.buyer, 100), status_text: str(r.status_text, 60), listing_external_id: /^[\w.:-]{1,200}$/.test(r.listing_external_id || '') ? r.listing_external_id : '' };
     return { ...base, description: str(r.description, 20000), quantity: int(r.quantity), sku: str(r.sku, 100), condition: str(r.condition, 60), category: str(r.category, 200), brand: str(r.brand, 100), size: str(r.size, 60), color: str(r.color, 60), photos: (Array.isArray(r.photos) ? r.photos : []).map(webUrl).filter(Boolean).slice(0, 24) };
   }
 
