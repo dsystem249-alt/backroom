@@ -6,7 +6,7 @@
 2. **Double sales can still happen.** Two buyers can pay within seconds, and marketplaces report sales late. Backroom narrows that window and warns you at once. It can't close it.
 3. **Poshmark, Mercari, Facebook, Depop and Vinted have no way to report sales.** With hands-free mode, your browser looks at their sold pages every 15 minutes. Without it, record each sale yourself right away.
 4. **It only works while your PC is on, awake and online.** It catches up afterwards.
-5. **Hands-free mode can cost you an account.** Poshmark and Vinted restrict automated tools, and others may too. It's off until you turn it on, for each marketplace separately.
+5. **Hands-free mode can cost you an account.** It appears to break the rules on every marketplace it covers. See `MARKETPLACE_RULES.md`. It's off until you turn it on, for each marketplace separately.
 6. **Hands-free mode will break sometimes.** It finds buttons by what they say. When a site changes, it stops and hands you the half-finished form instead of guessing.
 7. **It never solves CAPTCHAs.** It pauses that marketplace and alerts you. Finish the check in Backroom's window and it carries on by itself.
 
